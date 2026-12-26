@@ -10,6 +10,11 @@ fn main() {
         "ble_action",
         "subscribe_ble",
         "ack_ble",
+        "list_ble_samples",
+        "inspect_ble_sample",
+        "trial_action",
+        "subscribe_trial",
+        "ack_trial",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("无法构建 Smartsole 的桌面清单");

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { Bluetooth, FolderOpen, RefreshCw } from '@lucide/vue'
 import { active, deviceLabel, scanning, useBleCommand, type Overview } from '../ble'
 import BleLink from './BleLink.vue'
+import BleInspector from './BleInspector.vue'
 
 const props = defineProps<{ overview: Overview }>()
 const { send, problem, pending } = useBleCommand()
@@ -63,9 +64,12 @@ watch(() => target.value?.id, (id) => { if (!id) selected.value = '' })
   <section class="samples" aria-labelledby="samples-title">
     <div class="row">
       <h2 id="samples-title">本地诊断留样</h2>
-      <button v-if="overview.recent.length" class="secondary" @click="send({ type: 'showDirectory' })">
-        <FolderOpen aria-hidden="true" />打开留样目录
-      </button>
+      <div class="inline">
+        <BleInspector />
+        <button v-if="overview.recent.length" class="secondary" @click="send({ type: 'showDirectory' })">
+          <FolderOpen aria-hidden="true" />打开留样目录
+        </button>
+      </div>
     </div>
     <div v-for="item in overview.recent" :key="item.id" class="receipt" role="status">
       <strong :class="item.side">

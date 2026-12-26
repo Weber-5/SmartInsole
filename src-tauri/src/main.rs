@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod binding;
 mod ble;
 mod diagnostics;
 mod feed;
 mod preview;
 mod serial;
 mod settings;
+mod trial;
 
 use std::{env, fs, io, path::PathBuf, sync::Arc};
 
@@ -71,16 +73,20 @@ struct CommandError {
 #[tauri::command]
 fn save_settings(
     state: State<'_, Workbench>,
+    recorder: State<'_, Arc<trial::Recorder>>,
     request_id: Uuid,
+    directory_token: Option<Uuid>,
     settings: Preferences,
 ) -> Result<Preferences, CommandError> {
-    settings.write(&state.root).map_err(|_| CommandError {
-        request_id,
-        code: "SETTINGS_WRITE_FAILED",
-        scope: "settings",
-        message: "无法保存外观。请检查本地目录权限和磁盘空间后重试。",
-        retryable: true,
-    })?;
+    recorder
+        .save_preferences(&state.root, &settings, directory_token)
+        .map_err(|message| CommandError {
+            request_id,
+            code: "SETTINGS_WRITE_FAILED",
+            scope: "settings",
+            message,
+            retryable: true,
+        })?;
     Ok(settings)
 }
 
@@ -109,10 +115,18 @@ fn main() {
     tauri::Builder::default()
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                let recorder = window.state::<Arc<trial::Recorder>>();
+                if !recorder.begin_close() {
+                    api.prevent_close();
+                    return;
+                }
                 let hub = window.state::<Arc<ble::Hub>>().inner().clone();
                 match window.state::<Arc<serial::Service>>().request_close(&hub) {
                     ble::OnClose::Now => (),
-                    ble::OnClose::Wait => api.prevent_close(),
+                    ble::OnClose::Wait => {
+                        recorder.cancel_close();
+                        api.prevent_close();
+                    }
                     ble::OnClose::Drain => {
                         api.prevent_close();
                         let window = window.clone();
@@ -141,11 +155,10 @@ fn main() {
             });
             fs::create_dir_all(&profile)?;
             let instance = Uuid::new_v4();
-            app.manage(Arc::new(serial::Service::new(
-                root.join("diagnostics"),
-                instance,
-            )));
-            app.manage(Arc::new(ble::Hub::new(root.join("diagnostics"), instance)));
+            let bindings = binding::Bindings::new(root.join("diagnostics"), instance);
+            app.manage(bindings.trials.clone());
+            app.manage(Arc::new(serial::Service::new(bindings.clone())));
+            app.manage(Arc::new(ble::Hub::new(bindings)));
             app.manage(Workbench {
                 instance,
                 root,
@@ -183,7 +196,12 @@ fn main() {
             serial::ack_serial,
             ble::ble_action,
             ble::subscribe_ble,
-            ble::ack_ble
+            ble::ack_ble,
+            ble::review::list_ble_samples,
+            ble::review::inspect_ble_sample,
+            trial::trial_action,
+            trial::subscribe_trial,
+            trial::ack_trial
         ])
         .run(tauri::generate_context!())
         .expect("Smartsole 启动失败，请检查 WebView2 与本地数据目录权限");

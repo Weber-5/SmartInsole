@@ -2,12 +2,16 @@ import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { z } from 'zod'
 
+import { defaults, experiment } from './preferences'
+
 export const sides = [
   { id: 'left', short: 'L', label: '左脚' },
   { id: 'right', short: 'R', label: '右脚' },
 ] as const
 
-const settings = z.strictObject({ appearance: z.enum(['system', 'light', 'dark']) })
+const settings = z.strictObject({
+  appearance: z.enum(['system', 'light', 'dark']), experiment: experiment.default(defaults), directory: z.string().nullable().default(null),
+})
 export type Settings = z.infer<typeof settings>
 export type Appearance = Settings['appearance']
 
@@ -29,10 +33,10 @@ export async function getSnapshot() {
   return snapshot.parse(await invoke<unknown>('get_snapshot'))
 }
 
-export async function saveSettings(value: Settings) {
+export async function saveSettings(value: Settings, directoryToken: string | null) {
   const result = await invoke<unknown>('save_settings', {
     requestId: crypto.randomUUID(),
-    settings: value,
+    settings: value, directoryToken,
   })
   return settings.parse(result)
 }

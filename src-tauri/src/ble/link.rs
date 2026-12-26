@@ -13,6 +13,7 @@ use super::{
     types::{Address, Arrival, Device, Fault, Feature, Operation, Phase, Result},
 };
 use crate::preview::{Observer, Signal};
+use crate::{binding, serial::protocol::Receiver};
 
 #[cfg(test)]
 mod tests;
@@ -86,6 +87,7 @@ struct Stream {
     id: Uuid,
     feature: Feature,
     preview: Observer,
+    receiver: Receiver,
     sequence: u64,
 }
 
@@ -95,6 +97,7 @@ impl Stream {
             id,
             feature,
             preview: Observer::new(Instant::now()),
+            receiver: Receiver::ble(),
             sequence: 0,
         }
     }
@@ -227,14 +230,14 @@ impl Worker {
         }
     }
 
-    fn publish(&self, hub: &Hub) {
-        let preview = self
-            .stream
-            .as_ref()
-            .map(|s| s.preview.snapshot(Instant::now()));
+    fn publish(&mut self, hub: &Hub) {
+        let now = Instant::now();
+        let preview = self.stream.as_ref().map(|s| s.preview.snapshot(now));
+        let readings = self.stream.as_mut().map(|s| s.receiver.snapshot(now));
         let recording = self.capture.as_ref().map(Capture::status);
         let _ = hub.update(self.epoch, |item| {
             item.preview = preview;
+            item.readings = readings;
             item.recording = recording;
         });
     }
@@ -247,6 +250,7 @@ impl Worker {
         let bytes = bytes?;
         stream.sequence += 1;
         stream.preview.notification(&bytes, time.at, time.wall);
+        stream.receiver.receive(&bytes, time.at, time.wall, |_| {});
         if let Some(capture) = &mut self.capture {
             capture.notification(time, stream.sequence, &bytes).await?;
         }
@@ -319,7 +323,10 @@ impl Worker {
             }
             Operation::Unsubscribe { subscription } => {
                 self.detach(subscription)?;
-                hub.update(self.epoch, |s| s.phase = Phase::Unsubscribing)?;
+                hub.update(self.epoch, |s| {
+                    s.phase = Phase::Unsubscribing;
+                    s.readings = None;
+                })?;
                 self.handler.take().ok_or(Fault::Stale)?.stop().await?;
                 hub.update(self.epoch, |s| {
                     s.phase = Phase::Ready;
@@ -335,6 +342,16 @@ impl Worker {
 
     async fn diagnostic(&mut self, hub: &Hub, operation: Operation, time: Arrival) -> Result<()> {
         match operation {
+            Operation::SetSide {
+                side: Some(side), ..
+            } if !hub.bindings.trials.can_assign(side.foot()) => {
+                Err(Fault::Binding("仅可为中断脚重新核验原鞋垫。"))
+            }
+            Operation::SetSide { side: None, .. } | Operation::Start { .. }
+                if hub.bindings.trials.busy() =>
+            {
+                Err(Fault::Binding("正在记录试次，请先结束并保存。"))
+            }
             Operation::Subscribe { .. } | Operation::Unsubscribe { .. } => Err(Fault::Stale),
             Operation::Preview {
                 subscription,
@@ -348,7 +365,38 @@ impl Worker {
                 if self.capture.is_some() {
                     return Err(Fault::Busy);
                 }
-                hub.assign(self.epoch, side)
+                hub.assign(self.epoch, side)?;
+                self.current(subscription)?.receiver.reset_checks();
+                Ok(())
+            }
+            Operation::Verify {
+                subscription,
+                request,
+            } => {
+                if self.capture.is_some() {
+                    return Err(Fault::Busy);
+                }
+                let epoch = self.epoch;
+                let stream = self.current(subscription)?;
+                let source_id = hub.update(epoch, |s| {
+                    if s.phase != Phase::Subscribed
+                        || s.subscription != Some(subscription)
+                        || s.side.map(|v| v.foot()) != Some(request.side)
+                    {
+                        return Err(Fault::Stale);
+                    }
+                    Ok(s.device.id)
+                })??;
+                let source = binding::Source::Ble {
+                    connection_epoch: epoch,
+                    source_id,
+                    subscription_id: subscription,
+                };
+                stream
+                    .receiver
+                    .verify(&hub.bindings, source, request, time)
+                    .await
+                    .map_err(Fault::Binding)
             }
             Operation::Start {
                 subscription,
@@ -372,7 +420,7 @@ impl Worker {
                     Ok(s.device.id)
                 })??;
                 let source = Source {
-                    host: hub.host,
+                    host: hub.bindings.host,
                     origin: hub.origin,
                     device,
                     epoch: self.epoch,
@@ -381,7 +429,8 @@ impl Worker {
                     side,
                 };
                 let capture =
-                    Capture::begin(&hub.directory, source, &hardware, &firmware, time).await;
+                    Capture::begin(&hub.bindings.directory, source, &hardware, &firmware, time)
+                        .await;
                 hub.update(self.epoch, |s| {
                     s.saving = false;
                     s.recording = capture.as_ref().ok().map(Capture::status);

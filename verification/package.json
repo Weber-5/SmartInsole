@@ -13,7 +13,7 @@
     "gate": "node gate.mjs",
     "windows:bundle": "node windows-bundle.mjs",
     "sample:check": "node sample-evidence.mjs",
-    "desktop": "node verify.mjs"
+    "desktop": "node --experimental-sqlite verify.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.62.1"

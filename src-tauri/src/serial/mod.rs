@@ -1,18 +1,17 @@
 mod capture;
 mod ports;
-mod protocol;
+pub(crate) mod protocol;
 mod rate;
 #[cfg(test)]
 mod tests;
 
 use std::{
     io,
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use ports::{Config, Port};
+pub(crate) use ports::{Config, Port};
 use serde::{Deserialize, Serialize};
 use tauri::{State, ipc::Channel};
 use tokio::{
@@ -24,7 +23,7 @@ use tokio_serial::SerialPort;
 use uuid::Uuid;
 
 use crate::{
-    CommandError,
+    CommandError, binding,
     diagnostics::Arrival,
     feed::Feed,
     preview::{Observer, Preview},
@@ -51,11 +50,13 @@ enum Fault {
     Verify,
     Overflow,
     Pending,
+    Binding(&'static str),
 }
 
 impl Fault {
     fn error(self, request_id: Uuid) -> CommandError {
         let (code, message) = match self {
+            Self::Binding(message) => ("SERIAL_BINDING", message),
             Self::Recording => ("SERIAL_RECORDING", "正在留样或校验文件，请先停止并保存。"),
             Self::NoSource => (
                 "SERIAL_SOURCE",
@@ -176,6 +177,10 @@ pub enum Action {
         epoch: Uuid,
         visible: bool,
     },
+    Verify {
+        epoch: Uuid,
+        request: binding::Request,
+    },
     Rate {
         epoch: Uuid,
         request: rate::Request,
@@ -187,6 +192,7 @@ pub enum Action {
 }
 
 enum Request {
+    Verify(binding::Request),
     Rate(rate::Request),
     Sample(capture::Request),
 }
@@ -225,17 +231,38 @@ struct Registry {
 pub struct Service {
     control: Mutex<Registry>,
     feed: Feed<Option<Status>>,
-    directory: PathBuf,
-    host: Uuid,
+    bindings: binding::Bindings,
 }
 
 impl Service {
-    pub fn new(directory: PathBuf, host: Uuid) -> Self {
+    pub fn trial_device(&self, side: protocol::Side) -> Option<crate::trial::Device> {
+        let state = self.feed.latest.borrow();
+        let s = state.as_ref()?;
+        let readings = s.readings.as_ref()?;
+        if s.phase != Phase::Connected
+            || readings.conflict.is_some()
+            || s.sample.recording.is_some()
+            || s.sample.saving
+            || s.rate.as_ref().is_some_and(rate::View::pending)
+        {
+            return None;
+        }
+        let source = binding::Source::Serial {
+            connection_epoch: s.epoch,
+        };
+        let config = s.actual?;
+        crate::trial::Device::from_reading(
+            &readings.sides[side.index()],
+            source,
+            serde_json::json!({"port":s.port.name, "config":config, "confirmedRateHz":s.rate.as_ref().and_then(|r| r.rate_for(side))}),
+        )
+    }
+
+    pub fn new(bindings: binding::Bindings) -> Self {
         Self {
             control: Mutex::default(),
             feed: Feed::new(None),
-            directory,
-            host,
+            bindings,
         }
     }
 
@@ -333,7 +360,9 @@ impl Service {
         if active.sampling
             && matches!(
                 request,
-                Request::Rate(_) | Request::Sample(capture::Request::Start { .. })
+                Request::Rate(_)
+                    | Request::Verify(_)
+                    | Request::Sample(capture::Request::Start { .. })
             )
         {
             return Err(Fault::Recording);
@@ -554,16 +583,17 @@ impl Worker {
                 service.reserve(self.epoch, ticket)?;
                 self.rate.disarm();
                 let source = capture::Source {
-                    host: service.host,
+                    host: service.bindings.host,
                     epoch: self.epoch,
                     previous_epoch: self.previous_epoch,
                     origin: input.origin,
                     sequence: input.sequence,
                     actual: self.actual,
                     partial: input.receiver.has_partial_line(),
+                    prior_conflict: input.receiver.prior_conflict(input.origin),
                 };
                 match capture::Sample::begin(
-                    &service.directory,
+                    &service.bindings.directory,
                     source,
                     mode,
                     &hardware,
@@ -687,6 +717,15 @@ impl Worker {
                 }
                 Some(op) = self.operations.recv() => {
                     let result = match op.request {
+                        Request::Sample(capture::Request::Start {..}) | Request::Rate(_)
+                            if service.bindings.trials.busy() => Err(Fault::Binding("正在记录试次，请先结束并保存。")),
+                        Request::Verify(_) if self.sample.is_some() => Err(Fault::Recording),
+                        Request::Verify(request) => {
+                            let source = binding::Source::Serial { connection_epoch: self.epoch };
+                            input.receiver.verify(&service.bindings, source, request, Arrival::now())
+                                .await.map_err(Fault::Binding)
+                        }
+                        Request::Rate(_) if !input.receiver.identifiable() => Err(Fault::RateGuard),
                         Request::Rate(request) => self.write_rate(stream, request).await,
                         Request::Sample(request) => self.operate(service, input, request).await,
                     };
@@ -751,6 +790,12 @@ pub async fn serial_action(
         }
         Action::Disconnect { epoch } => service.disconnect(Some(epoch)),
         Action::Preview { epoch, visible } => service.set_preview(epoch, visible),
+        Action::Verify { epoch, request } => {
+            match service.dispatch(epoch, Request::Verify(request)) {
+                Ok(reply) => reply.await.unwrap_or(Err(Fault::Stale)),
+                Err(fault) => Err(fault),
+            }
+        }
         Action::Rate { epoch, request } => match service.dispatch(epoch, Request::Rate(request)) {
             Ok(reply) => reply.await.unwrap_or(Err(Fault::Stale)),
             Err(fault) => Err(fault),

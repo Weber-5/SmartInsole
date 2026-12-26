@@ -3,7 +3,7 @@ pub use crate::diagnostics::Arrival;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::preview::Preview;
+use crate::{binding, preview::Preview, serial::protocol};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,14 +12,23 @@ pub enum Side {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+impl Side {
+    pub fn foot(self) -> protocol::Side {
+        match self {
+            Self::Left => protocol::Side::L,
+            Self::Right => protocol::Side::R,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
     Notify,
     Indicate,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Feature {
     pub id: Uuid,
@@ -123,6 +132,7 @@ pub struct Link {
     pub subscription: Option<Uuid>,
     pub side: Option<Side>,
     pub preview: Option<Preview>,
+    pub readings: Option<protocol::Summary>,
     pub recording: Option<Recording>,
     pub saving: bool,
     pub problem: Option<&'static str>,
@@ -141,6 +151,7 @@ impl Link {
             subscription: None,
             side: None,
             preview: None,
+            readings: None,
             recording: None,
             saving: false,
             problem: None,
@@ -152,10 +163,36 @@ impl Link {
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
     pub scan: Scan,
+    pub dual_ready: bool,
     pub links: Vec<Link>,
     pub recent: Vec<Receipt>,
     pub directory: String,
     pub close_blocked: bool,
+}
+
+impl Overview {
+    pub fn both_verified(&self) -> bool {
+        let [a, b] = self.links.as_slice() else {
+            return false;
+        };
+        let verified = |l: &Link| {
+            l.phase == Phase::Subscribed
+                && l.subscription.is_some()
+                && l.side.is_some_and(|side| {
+                    l.readings.as_ref().is_some_and(|s| {
+                        let r = &s.sides[side.foot().index()];
+                        s.conflict.is_none() && r.check.verified && r.latest.is_some()
+                    })
+                })
+        };
+        a.device.id != b.device.id
+            && a.device.address.value != b.device.address.value
+            && a.subscription != b.subscription
+            && a.epoch != b.epoch
+            && a.side != b.side
+            && verified(a)
+            && verified(b)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +234,10 @@ pub enum Operation {
         subscription: Uuid,
         side: Option<Side>,
     },
+    Verify {
+        subscription: Uuid,
+        request: binding::Request,
+    },
     Start {
         subscription: Uuid,
         side: Side,
@@ -235,6 +276,7 @@ pub enum Fault {
     Storage,
     Verify,
     Folder,
+    Binding(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Fault>;
@@ -242,6 +284,7 @@ pub type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
     pub fn message(self) -> &'static str {
         match self {
+            Self::Binding(message) => message,
             Self::Radio => "未检测到可用的低功耗蓝牙。请在 Windows 打开蓝牙并检查适配器和驱动。",
             Self::Scan | Self::ScanStage(..) => {
                 "蓝牙扫描中断。请检查蓝牙开关及应用权限，再重新扫描。"

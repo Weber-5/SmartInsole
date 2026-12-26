@@ -22,6 +22,8 @@ test('Windows 发布配置仅允许本地主窗口及明确列出的命令', () 
     'allow-get-snapshot', 'allow-save-settings', 'core:window:allow-close',
     'allow-list-serial-ports', 'allow-inspect-serial-text', 'allow-serial-action',
     'allow-subscribe-serial', 'allow-ack-serial', 'allow-ble-action', 'allow-subscribe-ble', 'allow-ack-ble',
+    'allow-list-ble-samples', 'allow-inspect-ble-sample',
+    'allow-trial-action', 'allow-subscribe-trial', 'allow-ack-trial',
   ].sort())
   assert.match(security.csp, /script-src 'self';/)
   assert.match(security.csp, /connect-src ipc: http:\/\/ipc\.localhost;/)

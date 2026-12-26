@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { CircleDot, Flag, Square } from '@lucide/vue'
 import { sides } from '../native'
+import { sourceConflict } from '../binding'
 import { active, deviceLabel, featureLabel, receiving, useBleCommand, type Link, type Side } from '../ble'
 import RawPreview from './RawPreview.vue'
 
@@ -23,6 +24,19 @@ const marker = computed(() => (order.value % 2 ? '按下' : '松开') + '第 ' +
 const canMark = computed(() => !!recording.value?.segmentHasBytes && receiving(props.link))
 const hasAll = computed(() => recording.value?.step === 12 && !!recording.value.segmentHasBytes)
 const ready = computed(() => receiving(props.link) && !!props.link.side && !sampling.value)
+const conflict = computed(() => sourceConflict(props.link))
+const observed = computed(() => {
+  const data = props.link.readings
+  if (!data) return
+  const index = data.sides.findIndex((r) => r.count !== '0')
+  if (index >= 0) return { ...data.sides[index]!, label: sides[index]!.label }
+})
+const source = computed(() => {
+  if (conflict.value) return '来源冲突'
+  const side = sides.find((s) => s.id === props.link.side)
+  if (!side) return '足侧未选'
+  return side.label + (observed.value?.check.verified ? '（已核验）' : '（待核验）')
+})
 
 watch(() => props.link.selected, (id) => { if (id) feature.value = id })
 
@@ -96,9 +110,15 @@ function togglePreview(visible: boolean) {
         <p>特征 <code>{{ choice.characteristic }}</code> · 句柄 {{ choice.handle }}</p>
       </details>
       <template v-if="link.phase === 'subscribed' && link.subscription">
+        <p v-if="conflict" class="warning" role="alert">{{ conflict }}</p>
+        <p v-else-if="observed" class="hint">
+          {{ observed.wireLabel }} 报文 · 本批对应{{ observed.label }}
+          · {{ observed.count }} 帧 · {{ observed.interrupted ? '数据中断' : observed.check.verified ? '已核验' : '请核对实物' }}
+        </p>
+        <p v-else class="hint">已订阅，等待有效报文。{{ link.readings?.lastError }}</p>
         <div class="row sample-options">
-          <div role="group" aria-label="待核验足侧">
-            <p class="hint">待核验足侧</p>
+          <div role="group" aria-label="实物足侧">
+            <p class="hint">{{ observed?.check.verified ? '已核验足侧' : '待核验足侧' }}</p>
             <div class="inline">
               <button v-for="side in sides" :key="side.id" class="secondary"
                 :class="side.id" :aria-pressed="link.side === side.id"
@@ -147,7 +167,7 @@ function togglePreview(visible: boolean) {
         <p v-else class="hint">
           收到非空通知后按实物选择足侧。仅填版本号，移开双脚后开始，自动标记空载。
         </p>
-        <RawPreview v-if="link.preview" :source="link.side === 'left' ? '左脚（待核验）' : link.side === 'right' ? '右脚（待核验）' : '足侧未选'"
+        <RawPreview v-if="link.preview" :source="source"
           bluetooth :epoch="link.epoch" :data="link.preview" @visibility="togglePreview" />
       </template>
     </template>

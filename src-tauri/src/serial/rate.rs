@@ -55,6 +55,17 @@ pub(super) struct View {
     ticket: Option<Uuid>,
 }
 
+impl View {
+    pub(super) fn pending(&self) -> bool {
+        matches!(self.state, State::Querying | State::Setting)
+    }
+
+    pub(super) fn rate_for(&self, side: Side) -> Option<u8> {
+        self.confirmed_hz
+            .filter(|_| self.target == Some(side) && self.state == State::Confirmed)
+    }
+}
+
 pub(super) struct Rate {
     view: View,
     last: Option<Instant>,
@@ -246,7 +257,9 @@ mod tests {
         }
     }
     fn valid(rate: &mut Rate, label: WireLabel, now: Instant) {
-        let line = format!("{label:?},0,1,2,3,4,5,6,7,8,9,10,11,3.81\r\n");
+        let line = format!(
+            "{label:?},0.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,7.000000,8.000000,9.000000,10.000000,11.000000,3.81\r\n"
+        );
         Receiver::default().receive(line.as_bytes(), now, UNIX_EPOCH, |p| rate.observe(p, now));
     }
     fn single(now: Instant) -> Rate {

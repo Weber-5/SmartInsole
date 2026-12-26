@@ -11,10 +11,10 @@ pub(super) fn config() -> Config {
 }
 
 fn test_service() -> Service {
-    Service::new(
+    Service::new(binding::Bindings::new(
         std::env::temp_dir().join(Uuid::new_v4().to_string()),
         Uuid::new_v4(),
-    )
+    ))
 }
 
 fn source() -> Port {
@@ -54,7 +54,7 @@ async fn reader_and_commands_share_one_stream_and_reject_old_epoch() {
             .unwrap(),
         Err(Fault::RateGuard)
     );
-    let line = "L,0,0,1,1,2,3,1,2,3,4,5,6,3.80\r\n";
+    let line = "L,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,3.80\r\n";
     wire.write_all(line.repeat(2).as_bytes()).await.unwrap();
     observe(&service, |p| p.total_blocks == "1").await;
     service
@@ -296,11 +296,225 @@ async fn command(service: &Service, epoch: Uuid, request: Request) -> Result<(),
 }
 
 #[tokio::test]
+async fn startup_tail_recovers_but_a_later_missing_label_leaves_only_raw_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Arc::new(Service::new(binding::Bindings::new(
+        root.path().join("原始"),
+        Uuid::new_v4(),
+    )));
+    let mut worker = service
+        .begin(Uuid::new_v4(), source(), config())
+        .unwrap()
+        .unwrap();
+    let epoch = worker.epoch;
+    let (mut writer, mut reader) = tokio::io::duplex(512);
+    service.publish(epoch, |s| s.phase = Phase::Connected);
+    let owner = service.clone();
+    let task = tokio::spawn(async move {
+        let result = worker.read(&owner, &mut reader, |_| true).await;
+        owner.finish(epoch, result);
+    });
+    let line = b"L,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,0.000000,4.00\r\n";
+    let data = [&line[2..], line, line].concat();
+    writer.write_all(&data).await.unwrap();
+    observe(&service, |p| p.total_blocks == "1").await;
+    let before = status(&service);
+    let view = before.readings.unwrap();
+    assert_eq!(view.invalid, "1");
+    assert!(view.conflict.is_none() && view.last_error.is_none());
+    assert_eq!(view.sides[1].count, "2");
+    assert!(before.sample.available.allows(capture::Mode::Right));
+    let begin = Request::Verify(binding::Request {
+        side: protocol::Side::R,
+        ticket: view.sides[1].check.ticket,
+        action: binding::Action::Begin,
+    });
+    command(&service, epoch, begin).await.unwrap();
+    assert!(
+        status(&service).readings.unwrap().sides[1]
+            .check
+            .drop_v
+            .is_some()
+    );
+
+    writer.write_all(&data).await.unwrap();
+    observe(&service, |p| p.total_blocks == "2").await;
+    let blocked = status(&service);
+    let view = blocked.readings.unwrap();
+    assert!(view.conflict.is_some() && !view.dual_ready);
+    assert!(view.sides[1].check.drop_v.is_none() && view.sides[1].latest.is_none());
+    assert_eq!(view.sides[1].count, "4");
+    assert!(view.sides[1].diagnostic.is_some() && view.sides[0].diagnostic.is_none());
+    assert!(blocked.sample.available.raw && blocked.sample.available.guided.is_none());
+    let verify = Request::Verify(binding::Request {
+        side: protocol::Side::R,
+        ticket: view.sides[1].check.ticket,
+        action: binding::Action::Begin,
+    });
+    assert!(matches!(
+        command(&service, epoch, verify).await,
+        Err(Fault::Binding(_))
+    ));
+    let guided = start_sample(blocked.sample.ticket, capture::Mode::Right);
+    assert_eq!(command(&service, epoch, guided).await, Err(Fault::NoSource));
+    let write = Request::Rate(rate::Request::Set {
+        side: protocol::Side::R,
+        isolated: true,
+        ticket: Uuid::new_v4(),
+        hz: 50,
+    });
+    assert_eq!(command(&service, epoch, write).await, Err(Fault::RateGuard));
+    let query = Request::Rate(rate::Request::Query {
+        side: protocol::Side::R,
+        isolated: true,
+    });
+    assert_eq!(command(&service, epoch, query).await, Err(Fault::RateGuard));
+    // A new fault and good rows can arrive while the operator opens the dialog.
+    // Keep the first cause, without adding pre-start bytes to the recording.
+    writer
+        .write_all(b"X,1,2,3,4,5,6,7,8,9,10,11,12,13\r\n")
+        .await
+        .unwrap();
+    observe(&service, |p| p.total_blocks == "3").await;
+    assert!(!service.bindings.directory.exists());
+    command(
+        &service,
+        epoch,
+        start_sample(blocked.sample.ticket, capture::Mode::Raw),
+    )
+    .await
+    .unwrap();
+    let sample_id = status(&service).sample.recording.unwrap().id;
+    writer.write_all(line).await.unwrap();
+    observe(&service, |p| p.total_blocks == "4").await;
+    command(
+        &service,
+        epoch,
+        Request::Sample(capture::Request::Stop { sample_id }),
+    )
+    .await
+    .unwrap();
+    let sample = status(&service).sample;
+    let receipt = &sample.recent[0];
+    assert!(receipt.verified && !receipt.complete);
+    assert_eq!(receipt.bytes, line.len().to_string());
+    let text = std::fs::read_to_string(service.bindings.directory.join(&receipt.file)).unwrap();
+    let rows = text
+        .lines()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap())
+        .collect::<Vec<_>>();
+    let evidence = &rows[0]["priorConflict"];
+    assert_eq!(
+        evidence["trigger"]["shape"],
+        format!("{}#.##", "#.######,".repeat(12))
+    );
+    assert_eq!(
+        evidence["trigger"]["framesLR"],
+        serde_json::json!(["0", "2"])
+    );
+    assert_eq!(
+        evidence["previous"]["framesLR"],
+        serde_json::json!(["0", "0"])
+    );
+    assert_eq!(rows[0]["precedingBlock"], "3");
+    assert_eq!(rows[2]["hex"], crate::diagnostics::hex(line));
+    assert_eq!(rows.last().unwrap()["invalid"], "0");
+    service.disconnect(Some(epoch)).unwrap();
+    time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn changing_ports_drops_the_old_half_frame_and_rejects_old_confirmations() {
+    let service = Arc::new(test_service());
+    let row = b"L,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,0.000000,4.00\r\n";
+    let verify = |ticket| {
+        Request::Verify(binding::Request {
+            side: protocol::Side::R,
+            action: binding::Action::Begin,
+            ticket,
+        })
+    };
+    let mut old = None;
+    for name in ["COM1", "COM2"] {
+        let port = Port {
+            name: name.into(),
+            ..source()
+        };
+        let mut worker = service
+            .begin(Uuid::new_v4(), port, config())
+            .unwrap()
+            .unwrap();
+        let epoch = worker.epoch;
+        let (mut writer, mut reader) = tokio::io::duplex(512);
+        let owner = service.clone();
+        let task = tokio::spawn(async move {
+            let result = worker.read(&owner, &mut reader, |_| true).await;
+            owner.finish(epoch, result);
+        });
+        if let Some((previous, token)) = old {
+            writer.write_all(&row[14..]).await.unwrap();
+            observe(&service, |p| p.total_blocks == "1").await;
+            let readings = status(&service).readings.unwrap();
+            assert!(
+                readings
+                    .sides
+                    .iter()
+                    .all(|s| s.latest.is_none() && s.check.drop_v.is_none())
+            );
+            assert_eq!(
+                command(&service, previous, verify(token)).await,
+                Err(Fault::Stale)
+            );
+            writer
+                .write_all(b"R,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,4.00\r\n")
+                .await
+                .unwrap();
+            observe(&service, |p| p.total_blocks == "2").await;
+            writer.write_all(row).await.unwrap();
+            observe(&service, |p| p.total_blocks == "3").await;
+            assert!(matches!(
+                command(&service, epoch, verify(token)).await,
+                Err(Fault::Binding(_))
+            ));
+            let view = status(&service).readings.unwrap();
+            assert!(!view.dual_ready && view.sides.iter().all(|s| s.count == "1"));
+            writer.write_all(&row[2..]).await.unwrap();
+            observe(&service, |p| p.total_blocks == "4").await;
+            let after = status(&service);
+            assert!(after.readings.unwrap().conflict.is_some());
+            assert!(after.sample.available.guided.is_none() && after.sample.available.raw);
+        } else {
+            writer
+                .write_all(&[&row[..], &row[..14]].concat())
+                .await
+                .unwrap();
+            observe(&service, |p| p.total_blocks == "1").await;
+            let ticket = status(&service).readings.unwrap().sides[1].check.ticket;
+            command(&service, epoch, verify(ticket)).await.unwrap();
+            let view = status(&service).readings.unwrap();
+            assert!(view.sides[1].check.drop_v.is_some() && view.sides[0].latest.is_none());
+            old = Some((epoch, view.sides[1].check.ticket));
+        }
+        service.disconnect(Some(epoch)).unwrap();
+        time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
     use capture::{Mode, Request as Sample};
     let root = tempfile::tempdir().unwrap();
-    let service = Arc::new(Service::new(root.path().join("原始"), Uuid::new_v4()));
-    let hub = crate::ble::Hub::new(service.directory.clone(), service.host);
+    let service = Arc::new(Service::new(binding::Bindings::new(
+        root.path().join("原始"),
+        Uuid::new_v4(),
+    )));
+    let hub = crate::ble::Hub::new(service.bindings.clone());
     let mut worker = service
         .begin(Uuid::new_v4(), source(), config())
         .unwrap()
@@ -315,7 +529,7 @@ async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
         result
     });
     let ticket = status(&service).sample.ticket;
-    let left = "R,0,0,1,1,2,3,1,2,3,4,5,6,3.82\r\n";
+    let left = "R,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,3.82\r\n";
     let query = rate::Request::Query {
         side: protocol::Side::L,
         isolated: true,
@@ -360,7 +574,7 @@ async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
     wire.write_all(b"RATE=100\r\n").await.unwrap();
     observe(&service, |p| p.total_blocks == "2").await;
     assert!(serde_json::to_value(status(&service)).unwrap()["rate"]["ticket"].is_string());
-    assert!(!service.directory.exists());
+    assert!(!service.bindings.directory.exists());
     command(&service, epoch, start_sample(ticket, Mode::Left))
         .await
         .unwrap();
@@ -413,7 +627,7 @@ async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
     assert_eq!(receipt.frames, ["30", "0"]);
     assert_eq!(receipt.bytes, body.len().to_string());
     assert!(receipt.verified && !receipt.complete);
-    let text = std::fs::read_to_string(service.directory.join(&receipt.file)).unwrap();
+    let text = std::fs::read_to_string(service.bindings.directory.join(&receipt.file)).unwrap();
     let block: serde_json::Value = serde_json::from_str(text.lines().nth(2).unwrap()).unwrap();
     assert_eq!(block["streamBlock"], "3");
     assert_eq!(block["rowEnds"][0][1], "R");
@@ -423,7 +637,7 @@ async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
         command(&service, epoch, start_sample(ticket, Mode::Left)).await,
         Err(Fault::Stale)
     );
-    assert_eq!(service.directory.read_dir().unwrap().count(), 1);
+    assert_eq!(service.bindings.directory.read_dir().unwrap().count(), 1);
     assert!(matches!(
         service.request_close(&hub),
         crate::ble::OnClose::Now
@@ -439,7 +653,10 @@ async fn reader_records_despite_hidden_preview_and_rejects_stale_actions() {
 async fn unexpected_disconnect_saves_only_that_epoch_and_retains_receipts() {
     use capture::Mode;
     let root = tempfile::tempdir().unwrap();
-    let service = Arc::new(Service::new(root.path().join("本地"), Uuid::new_v4()));
+    let service = Arc::new(Service::new(binding::Bindings::new(
+        root.path().join("本地"),
+        Uuid::new_v4(),
+    )));
     let mut previous = None;
     for (index, mode) in [Mode::Raw, Mode::Both].into_iter().enumerate() {
         let mut worker = service
@@ -465,7 +682,7 @@ async fn unexpected_disconnect_saves_only_that_epoch_and_retains_receipts() {
         let data: &[u8] = if mode == Mode::Raw {
             b"\x00x\xff\r\n"
         } else {
-            b"R,0,0,0,0,0,0,1,2,3,4,5,6,3.9\r\nL,0,0,0,0,0,0,6,5,4,3,2,1,3.8\r\n"
+            b"R,0.000000,0.000000,0.000000,0.000000,0.000000,0.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,3.90\r\nL,0.000000,0.000000,0.000000,0.000000,0.000000,0.000000,6.000000,5.000000,4.000000,3.000000,2.000000,1.000000,3.80\r\n"
         };
         wire.write_all(data).await.unwrap();
         observe(&service, |s| s.total_blocks == "1").await;
@@ -487,7 +704,7 @@ async fn unexpected_disconnect_saves_only_that_epoch_and_retains_receipts() {
         assert!(!receipt.complete && receipt.verified);
         assert_eq!(receipt.epoch, epoch);
         assert_eq!(receipt.bytes, data.len().to_string());
-        let rows = std::fs::read_to_string(service.directory.join(&receipt.file)).unwrap();
+        let rows = std::fs::read_to_string(service.bindings.directory.join(&receipt.file)).unwrap();
         assert!(rows.contains("SERIAL_LOST"));
         assert!(rows.contains(&crate::diagnostics::hex(data)));
         previous = Some(epoch);

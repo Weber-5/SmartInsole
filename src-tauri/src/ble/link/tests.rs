@@ -51,10 +51,207 @@ fn start(subscription: Uuid, side: Side) -> Operation {
     }
 }
 
+fn select(subscription: Uuid, side: Side) -> Operation {
+    Operation::SetSide {
+        subscription,
+        side: Some(side),
+    }
+}
+
+async fn check(worker: &mut Worker, hub: &Hub, side: Side, action: binding::Action) -> Result<()> {
+    let stream = worker.stream.as_mut().unwrap();
+    let time = Arrival::now();
+    let side = side.foot();
+    let ticket = stream.receiver.snapshot(time.at).sides[side.index()]
+        .check
+        .ticket;
+    let operation = Operation::Verify {
+        subscription: stream.id,
+        request: binding::Request {
+            side,
+            action,
+            ticket,
+        },
+    };
+    worker.diagnostic(hub, operation, time).await
+}
+
+#[tokio::test]
+async fn two_subscriptions_require_the_correct_physical_side_and_independent_rechecks() {
+    use binding::Action::*;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = std::sync::Arc::new(Hub::new(binding::Bindings::new(
+        dir.path().into(),
+        Uuid::new_v4(),
+    )));
+    let (a, mut right) = observer(&hub);
+    let id = hub
+        .change(|core| {
+            let mut duplicate = core.view.links[0].device.clone();
+            let original = duplicate.id;
+            duplicate.id = Uuid::new_v4();
+            let alias = duplicate.id;
+            core.view.scan.devices.push(duplicate);
+            Ok([original, alias])
+        })
+        .unwrap();
+    for device in id {
+        assert_eq!(hub.connect(device), Err(Fault::Conflict));
+    }
+    let (b, mut left) = observer(&hub);
+    hub.update(left.epoch, |l| l.device.address.value = 1)
+        .unwrap();
+    let time = Arrival::now();
+    right
+        .diagnostic(&hub, select(a, Side::Left), time)
+        .await
+        .unwrap();
+    right
+        .receive(a, time, Ok(b"L,0,0,1,1,2,3,3,3,3,3,3,3,4\r\n".to_vec()))
+        .await
+        .unwrap();
+    assert!(check(&mut right, &hub, Side::Left, Begin).await.is_err());
+    assert_eq!(
+        check(&mut right, &hub, Side::Right, Begin).await,
+        Err(Fault::Stale)
+    );
+    right
+        .diagnostic(&hub, select(a, Side::Right), time)
+        .await
+        .unwrap();
+    assert_eq!(
+        left.diagnostic(&hub, select(b, Side::Right), time).await,
+        Err(Fault::Conflict)
+    );
+    left.diagnostic(&hub, select(b, Side::Left), time)
+        .await
+        .unwrap();
+    left.receive(b, time, Ok(b"R,0,0,1,1,2,3,3,3,3,3,3,3,4\r\n".to_vec()))
+        .await
+        .unwrap();
+    for (worker, subscription, side, tag) in [
+        (&mut right, a, Side::Right, "L"),
+        (&mut left, b, Side::Left, "R"),
+    ] {
+        check(worker, &hub, side, Begin).await.unwrap();
+        for channel in (1..=6).rev() {
+            let mut volts = ["3"; 6];
+            volts[usize::from(channel - 1)] = "0";
+            let bytes = format!("{tag},0,0,1,1,2,3,{},4\r\n", volts.join(","));
+            worker
+                .receive(subscription, Arrival::now(), Ok(bytes.into_bytes()))
+                .await
+                .unwrap();
+            check(worker, &hub, side, Point { channel }).await.unwrap();
+        }
+        check(worker, &hub, side, Confirm).await.unwrap();
+        worker.publish(&hub);
+        assert_eq!(hub.feed.latest.borrow().dual_ready, side == Side::Left);
+    }
+    let previous = right
+        .current(a)
+        .unwrap()
+        .receiver
+        .snapshot(Instant::now())
+        .sides[1]
+        .check
+        .ticket;
+    right
+        .diagnostic(
+            &hub,
+            Operation::SetSide {
+                subscription: a,
+                side: None,
+            },
+            Arrival::now(),
+        )
+        .await
+        .unwrap();
+    assert!(!hub.feed.latest.borrow().dual_ready);
+    right
+        .diagnostic(&hub, select(a, Side::Right), Arrival::now())
+        .await
+        .unwrap();
+    right.publish(&hub);
+    let view = hub.feed.latest.borrow();
+    let current = &view.links[0].readings.as_ref().unwrap().sides[1].check;
+    assert!(!current.verified && current.drop_v.is_none());
+    assert_ne!(current.ticket, previous);
+    assert!(
+        view.links[1].readings.as_ref().unwrap().sides[0]
+            .check
+            .verified
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn resubscription_drops_a_partial_frame_and_late_valid_callbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(binding::Bindings::new(dir.path().into(), Uuid::new_v4()));
+    let (old, mut worker) = observer(&hub);
+    let line = b"L,0,0,1,1,2,3,3,3,3,3,3,0,4\r\n";
+    worker
+        .receive(old, Arrival::now(), Ok(line[..2].to_vec()))
+        .await
+        .unwrap();
+    let feature = worker.current(old).unwrap().feature.clone();
+    worker.detach(old).unwrap();
+    let new = Uuid::new_v4();
+    worker.stream = Some(Stream::new(new, feature));
+    hub.update(worker.epoch, |s| s.subscription = Some(new))
+        .unwrap();
+    worker
+        .receive(old, Arrival::now(), Ok(line.to_vec()))
+        .await
+        .unwrap();
+    worker
+        .receive(new, Arrival::now(), Ok(line[2..].to_vec()))
+        .await
+        .unwrap();
+    let stream = worker.current(new).unwrap();
+    assert_eq!(stream.sequence, 1);
+    assert!(
+        stream
+            .receiver
+            .snapshot(Instant::now())
+            .sides
+            .iter()
+            .all(|s| s.count == "0")
+    );
+    assert_eq!(
+        worker
+            .diagnostic(&hub, select(old, Side::Right), Arrival::now())
+            .await,
+        Err(Fault::Stale)
+    );
+    worker
+        .receive(new, Arrival::now(), Ok(line.to_vec()))
+        .await
+        .unwrap();
+    worker
+        .diagnostic(&hub, select(new, Side::Right), Arrival::now())
+        .await
+        .unwrap();
+    check(&mut worker, &hub, Side::Right, binding::Action::Begin)
+        .await
+        .unwrap();
+    worker.publish(&hub);
+    let view = hub.feed.latest.borrow();
+    assert!(view.links[0].readings.as_ref().unwrap().conflict.is_none());
+    let foot = &view.links[0].readings.as_ref().unwrap().sides[1];
+    assert_eq!(foot.count, "1");
+    assert!(foot.check.drop_v.is_some());
+    assert!(!foot.check.verified);
+}
+
 #[tokio::test]
 async fn no_notification_empty_and_stale_data_cannot_start_sampling() {
     let folder = tempfile::tempdir().unwrap();
-    let hub = Hub::new(folder.path().join("diagnostics"), Uuid::new_v4());
+    let hub = Hub::new(binding::Bindings::new(
+        folder.path().join("diagnostics"),
+        Uuid::new_v4(),
+    ));
     let (id, mut worker) = observer(&hub);
     hub.assign(worker.epoch, Some(Side::Right)).unwrap();
     worker
@@ -83,13 +280,13 @@ async fn no_notification_empty_and_stale_data_cannot_start_sampling() {
             .await,
         Err(Fault::NoNotifications)
     );
-    assert!(!hub.directory.exists());
+    assert!(!hub.bindings.directory.exists());
 }
 
 #[tokio::test]
 async fn cancel_discard_late_callbacks_and_restart_in_new_epoch() {
     let dir = tempfile::tempdir().unwrap();
-    let hub = Hub::new(dir.path().into(), Uuid::new_v4());
+    let hub = Hub::new(binding::Bindings::new(dir.path().into(), Uuid::new_v4()));
     let (id, mut worker) = observer(&hub);
     worker
         .receive(id, Arrival::now(), Ok(b"fragment".to_vec()))
@@ -130,7 +327,7 @@ async fn cancel_discard_late_callbacks_and_restart_in_new_epoch() {
 #[tokio::test]
 async fn two_sources_own_their_samples_and_disconnect_independently() {
     let dir = tempfile::tempdir().unwrap();
-    let hub = Hub::new(dir.path().into(), Uuid::new_v4());
+    let hub = Hub::new(binding::Bindings::new(dir.path().into(), Uuid::new_v4()));
     let (a, mut left) = observer(&hub);
     let (b, mut right) = observer(&hub);
     hub.assign(left.epoch, Some(Side::Left)).unwrap();
@@ -225,7 +422,10 @@ async fn two_sources_own_their_samples_and_disconnect_independently() {
 #[tokio::test]
 async fn complete_worker_recording_can_be_reviewed_without_exposing_bytes() {
     let root = tempfile::tempdir().unwrap();
-    let hub = Hub::new(root.path().join("diagnostics"), Uuid::new_v4());
+    let hub = Hub::new(binding::Bindings::new(
+        root.path().join("diagnostics"),
+        Uuid::new_v4(),
+    ));
     let (subscription, mut worker) = observer(&hub);
     hub.assign(worker.epoch, Some(Side::Left)).unwrap();
     worker
@@ -259,7 +459,7 @@ async fn complete_worker_recording_can_be_reviewed_without_exposing_bytes() {
         .unwrap();
     let receipt = hub.feed.latest.borrow().recent[0].clone();
     assert!(receipt.verified && receipt.complete);
-    let review = crate::diagnostics::check_fixture(&hub.directory, &receipt.file, true);
+    let review = crate::diagnostics::check_fixture(&hub.bindings.directory, &receipt.file, true);
     assert_eq!(review["transport"], "BLE");
     assert_eq!(review["blocks"], 26);
     assert_eq!(review["bytes"], 13 * 4100);

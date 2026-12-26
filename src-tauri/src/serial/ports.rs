@@ -27,12 +27,15 @@ pub struct Config {
 
 impl Config {
     pub(super) fn validate(self) -> Result<(), Fault> {
-        if self.baud_rate == 0
-            || (self.data_bits == DataBits::Five && self.stop_bits == StopBits::Two)
-        {
+        if !self.supported() {
             return Err(Fault::Config);
         }
         Ok(())
+    }
+
+    pub(crate) fn supported(self) -> bool {
+        self.baud_rate != 0
+            && !(self.data_bits == DataBits::Five && self.stop_bits == StopBits::Two)
     }
 
     fn read_back(port: &SerialStream) -> tokio_serial::Result<Self> {

@@ -18,7 +18,7 @@ const instructions = {
   left: '只给左脚供电，核对 R 报文。保持空载开始，依次按下、松开六个实物点。',
   right: '只给右脚供电，核对 L 报文。保持空载开始，依次按下、松开六个实物点。',
   both: '同一串口应同时收到 L 和 R。空载开始，先按下并松开左脚第 1 点，再对右脚第 1 点重复。',
-  raw: '有原始字节但无法核对报文时使用。只保存排查片段，文件标为不完整。',
+  raw: '原文从点击开始后记录，文件标为不完整。若本次连接已出现来源冲突，另附首次冲突和前一条异常的脱敏结构。',
 }
 const panel = ref<HTMLElement>()
 const expanded = ref(false)
@@ -43,6 +43,10 @@ const valid = computed(() => validLabel(hardware.value) && validLabel(firmware.v
 const eligible = computed(() => props.status?.phase === 'connected' && !active.value && !!selection.value)
 const ready = computed(() => eligible.value && valid.value && confirmed.value && !props.pending)
 const guidance = computed(() => {
+  if (props.status?.phase === 'connected' && props.status.readings?.conflict) {
+    if (chosen.value !== 'raw') return '来源冲突，重连前只能选择「排查原文」。'
+    return eligible.value ? '可保留故障片段。请先保存，再分脚重连。' : '等待串口收到原始字节。'
+  }
   if (!chosen.value) return '按实物选择留样方式。单脚换侧前请断开串口，再连接主机。'
   if (props.status?.phase !== 'connected') return '请先连接主机串口，等待真实数据。'
   if (['querying', 'setting'].includes(props.status.rate?.state ?? '')) return '请等设备回复采样率命令后再留样。'
@@ -113,7 +117,8 @@ watch(() => recent.value[0]?.id, (id) => { if (id) void reveal() })
     <div class="row head">
       <div>
         <h3 id="serial-sample-title">串口原始留样</h3>
-        <p v-if="!active" class="hint">单脚六点按压与双足同口核对 · 仅保存到本机</p>
+        <p v-if="!active && status?.readings?.conflict" class="hint">如需保留故障片段，请在断开前选择「准备留样 → 排查原文」。</p>
+        <p v-else-if="!active" class="hint">单脚六点按压与双足同口核对 · 仅保存到本机</p>
       </div>
       <div class="inline">
         <button v-if="recent.length" class="link" @click="openFolder({ type: 'showDirectory' })">
@@ -181,7 +186,7 @@ watch(() => recent.value[0]?.id, (id) => { if (id) void reveal() })
         <p role="status" aria-label="留样条件" class="hint">{{ guidance }}</p>
         <div class="row buttons">
           <label class="inline"><input v-model="confirmed" :disabled="!eligible || !valid || pending" type="checkbox" />
-            {{ chosen === 'raw' ? '我已辨认主机，仅保留故障原文' : '我已核对实物足侧、供电和报文标识，鞋垫空载' }}
+            {{ chosen === 'raw' ? '我已辨认主机，同意保留排查片段和脱敏结构' : '我已核对实物足侧、供电和报文标识，鞋垫空载' }}
           </label>
           <button class="primary" :disabled="!ready" @click="start">
             <CircleDot aria-hidden="true" />{{ chosen === 'raw' ? '开始保留原文' : '开始串口留样' }}

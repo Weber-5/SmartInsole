@@ -193,7 +193,10 @@ mod tests {
     #[test]
     fn scan_results_have_a_visible_limit_and_late_cancellation_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::new(dir.path().join("diagnostics"), Uuid::new_v4());
+        let hub = Hub::new(crate::binding::Bindings::new(
+            dir.path().join("diagnostics"),
+            Uuid::new_v4(),
+        ));
         let mut scan = Scan {
             id: Some(Uuid::new_v4()),
             ..Scan::default()
@@ -209,6 +212,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hub.cancel_scan(Uuid::new_v4()), Err(Fault::Stale));
-        assert!(!hub.directory.exists());
+        assert!(!hub.bindings.directory.exists());
     }
 }

@@ -1,24 +1,17 @@
 <script setup lang="ts">
 import { sides, type Snapshot } from '../native'
-import type { Link, Side } from '../ble'
+import type { Link } from '../ble'
+import { footStatus } from '../binding'
 import type { SerialStatus } from '../serial'
 const props = defineProps<{
   snapshot: Snapshot; detailed?: boolean; diagnosing?: boolean; links?: Link[]
   serial?: SerialStatus | null | undefined
 }>()
-function diagnostic(side: Side) {
-  const link = props.links?.find((item) => item.side === side)
-  if (props.serial?.phase === 'connected') {
-    const foot = props.serial.readings?.sides[side === 'left' ? 0 : 1]
-    if (foot?.interrupted) return '串口数据中断'
-    if (foot?.latest) {
-      const rate = foot.frequencyHz === null ? '' : foot.frequencyHz.toFixed(1) + ' Hz · '
-      return rate + '待核验'
-    }
-    if (!link) return '等待报文'
-  }
-  if (link) return link.device.id.slice(0, 8) + (link.recording ? ' · 留样中' : ' · 待核验')
-  return props.diagnosing ? '未核验' : '未连接'
+function diagnostic(side: typeof sides[number]) {
+  const foot = footStatus(side, props.serial, props.links)
+  if (foot.link?.recording) return '留样中'
+  const hz = foot.reading?.frequencyHz
+  return (hz == null ? '' : hz.toFixed(1) + ' Hz · ') + foot.status
 }
 </script>
 
@@ -31,7 +24,7 @@ function diagnostic(side: Side) {
     <span v-if="snapshot.connectedSides.includes(side.id)" class="inline">
       <span class="dot connected"></span>已连接
     </span>
-    <span v-else class="inline muted"><span class="dot"></span>{{ diagnostic(side.id) }}</span>
+    <span v-else class="inline muted"><span class="dot"></span>{{ diagnostic(side) }}</span>
   </div>
 </template>
 

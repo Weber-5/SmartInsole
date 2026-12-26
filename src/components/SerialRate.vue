@@ -4,7 +4,8 @@ import type { SerialAction, SerialStatus } from '../serial'
 
 const props = defineProps<{ status: SerialStatus | null | undefined; pending: boolean; locked?: boolean }>()
 const emit = defineEmits<{ send: [action: SerialAction] }>()
-const rate = computed(() => props.status?.rate)
+const conflict = computed(() => props.status?.readings?.conflict)
+const rate = computed(() => conflict.value ? null : props.status?.rate)
 const target = computed(() => rate.value?.target)
 const label = computed(() => target.value === 'L' ? '左脚' : target.value === 'R' ? '右脚' : '未确认')
 const expected = ref<number | ''>(100)
@@ -70,7 +71,8 @@ function write() {
     </div>
     <p v-if="!valid" class="warning" role="alert">采样率须为 1–100 Hz 的整数。</p>
     <p role="status" aria-label="调频状态" class="hint">
-      {{ locked ? '留样期间不允许查询或调频。'
+      {{ locked ? '留样或试次期间不允许查询或调频。'
+        : conflict ? '足侧来源不明，重连前已停用查询和调频。'
         : rate?.state === 'confirmed' && !rate.ticket ? '写入许可已失效。如需更改，请重新查询。'
         : rate ? hints[rate.state] : '连接主机后，先确认单脚有效数据。' }}
       <template v-if="rate?.requestedHz">上次请求写入 {{ rate.requestedHz }} Hz。</template>

@@ -112,6 +112,7 @@ impl Availability {
         }
         let recent = |t: Instant| now.duration_since(t) < SILENCE;
         let guided = match rx.last_frames() {
+            _ if !rx.identifiable() => None,
             [Some(l), None] if recent(l) => Some(Mode::Left),
             [None, Some(r)] if recent(r) => Some(Mode::Right),
             [Some(l), Some(r)] if recent(l) && recent(r) => Some(Mode::Both),
@@ -194,6 +195,7 @@ pub struct Source {
     pub actual: Config,
     pub sequence: u64,
     pub partial: bool,
+    pub prior_conflict: Option<Value>,
 }
 
 #[derive(Default)]
@@ -242,7 +244,7 @@ impl Sample {
         let firmware = version(firmware)?;
         let id = Uuid::new_v4();
         let mut file = Journal::create(root, &format!("T04-S-{id}"), source.origin).await?;
-        file.append(time, json!({
+        let mut header = json!({
             "type":"header", "schema":"smartsole.serial.diagnostic.v2", "appVersion":env!("CARGO_PKG_VERSION"),
             "transport":"serial", "receiver":"RF-BM-2642", "sampleId":id,
             "wireToFoot":{"L":WireLabel::L.foot(), "R":WireLabel::R.foot()},
@@ -253,7 +255,13 @@ impl Sample {
             "timebase":"host monotonic ns since port read loop and Unix ms at receipt",
             "rowEnds":"[exclusive byte offset within this block, wire label]. No pairing or device clocks.",
             "pointOrder":"physical order only, channel mapping unknown"
-        })).await?;
+        });
+        if mode == Mode::Raw
+            && let Some(conflict) = source.prior_conflict
+        {
+            header["priorConflict"] = conflict;
+        }
+        file.append(time, header).await?;
         file.append(time, mode.marker(0)).await?;
         file.flush().await?;
         Ok(Self {

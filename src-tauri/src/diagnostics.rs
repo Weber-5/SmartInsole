@@ -82,7 +82,7 @@ pub fn checked_directory(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn redirected(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn redirected(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

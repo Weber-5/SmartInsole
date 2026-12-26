@@ -4,6 +4,19 @@ import { z } from 'zod'
 import { errorMessage } from './native'
 
 const counter = z.string().regex(/^\d+$/)
+const axis = z.tuple([z.number(), z.number(), z.number()])
+export const measurements = z.object({
+  accelerationG: axis, gyroDps: axis, fsrV: z.array(z.number()).length(6), batteryV: z.number(),
+})
+
+export function formatReading(value: number | undefined, digits = 6) {
+  if (value === undefined) return '—'
+  if (Math.abs(value) >= 10000 || (value !== 0 && Math.abs(value) < 10 ** -digits)) {
+    return value.toExponential(3)
+  }
+  return value.toFixed(digits)
+}
+
 export const diagnostic = z.object({
   visible: z.boolean(),
   signal: z.enum(['waiting', 'noPayload', 'unverified', 'interrupted']),

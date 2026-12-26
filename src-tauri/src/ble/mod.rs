@@ -3,6 +3,7 @@ mod discovery;
 mod gatt;
 mod link;
 mod radio;
+pub(crate) mod review;
 mod types;
 
 use std::{
@@ -16,7 +17,7 @@ use tauri::{State, ipc::Channel};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::{CommandError, feed::Feed};
+use crate::{CommandError, binding::Bindings, feed::Feed};
 use types::{Command, Fault, Link, Overview, Phase, Receipt, Result, ScanPhase, Side};
 
 struct Core {
@@ -54,6 +55,8 @@ impl Core {
         for item in self.view.links.iter_mut().filter(matches) {
             if let Some(control) = self.controls.get(&item.epoch) {
                 item.phase = Phase::Closing;
+                item.readings = None;
+                self.view.dual_ready = false;
                 control.cancel();
             }
         }
@@ -64,8 +67,7 @@ impl Core {
 pub struct Hub {
     core: Mutex<Core>,
     feed: Feed<Overview>,
-    directory: PathBuf,
-    host: Uuid,
+    bindings: Bindings,
     origin: Instant,
     salt: Uuid,
 }
@@ -77,9 +79,37 @@ pub enum OnClose {
 }
 
 impl Hub {
-    pub fn new(directory: PathBuf, host: Uuid) -> Self {
+    pub fn trial_device(
+        &self,
+        side: crate::serial::protocol::Side,
+    ) -> Option<crate::trial::Device> {
+        let core = self.core.lock().unwrap();
+        let l = core.view.links.iter().find(|l| {
+            l.phase == Phase::Subscribed
+                && l.side.map(|s| s.foot()) == Some(side)
+                && l.recording.is_none()
+                && !l.saving
+        })?;
+        let source = crate::binding::Source::Ble {
+            connection_epoch: l.epoch,
+            subscription_id: l.subscription?,
+            source_id: l.device.id,
+        };
+        let readings = l.readings.as_ref()?;
+        if readings.conflict.is_some() {
+            return None;
+        }
+        let feature = l.features.iter().find(|f| Some(f.id) == l.selected)?;
+        crate::trial::Device::from_reading(
+            &readings.sides[side.index()],
+            source,
+            serde_json::json!({"feature":feature}),
+        )
+    }
+
+    pub fn new(bindings: Bindings) -> Self {
         let view = Overview {
-            directory: directory.to_string_lossy().into_owned(),
+            directory: bindings.directory.to_string_lossy().into_owned(),
             ..Overview::default()
         };
         Self {
@@ -90,8 +120,7 @@ impl Hub {
                 scan_stop: None,
                 exiting: false,
             }),
-            host,
-            directory,
+            bindings,
             salt: Uuid::new_v4(),
             origin: Instant::now(),
         }
@@ -102,6 +131,7 @@ impl Hub {
     fn change<T>(&self, action: impl FnOnce(&mut Core) -> Result<T>) -> Result<T> {
         let mut core = self.core.lock().unwrap();
         let result = action(&mut core)?;
+        core.view.dual_ready = core.view.both_verified();
         self.feed.latest.send_replace(core.view.clone());
         Ok(result)
     }
@@ -141,6 +171,7 @@ impl Hub {
                 .filter(|s| s.phase == Phase::Subscribed && !s.saving && s.recording.is_none())
                 .ok_or(Fault::Stale)?;
             link.side = side;
+            link.readings = None;
             Ok(())
         })
     }
@@ -179,12 +210,10 @@ impl Hub {
                 .find(|d| d.id == id)
                 .cloned()
                 .ok_or(Fault::Missing)?;
-            if core
-                .view
-                .links
-                .iter()
-                .any(|l| l.device.id == id && core.controls.contains_key(&l.epoch))
-            {
+            if core.view.links.iter().any(|l| {
+                (l.device.id == id || l.device.address.value == device.address.value)
+                    && core.controls.contains_key(&l.epoch)
+            }) {
                 return Err(Fault::Conflict);
             }
             core.view.links.retain(|l| l.device.id != id);
@@ -231,6 +260,7 @@ impl Hub {
             link.selected = None;
             link.side = None;
             link.preview = None;
+            link.readings = None;
             link.recording = None;
             link.saving = false;
             if !core.busy() {
@@ -276,13 +306,13 @@ impl Hub {
     }
 
     fn show_directory(&self) -> Result<()> {
-        crate::diagnostics::checked_directory(&self.directory)?;
+        crate::diagnostics::checked_directory(&self.bindings.directory)?;
         let windows = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or(Fault::Folder)?;
         std::process::Command::new(windows.join("explorer.exe"))
-            .arg(&self.directory)
+            .arg(&self.bindings.directory)
             .spawn()
             .map_err(|_| Fault::Folder)?;
         Ok(())

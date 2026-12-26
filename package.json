@@ -1,6 +1,6 @@
 {
   "name": "smartsole",
-  "version": "4.0.0-alpha.7",
+  "version": "4.0.0-alpha.21",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,7 @@
     "dev": "tauri dev",
     "dev:web": "vite",
     "check": "vue-tsc --noEmit",
+    "test:signals": "node --experimental-strip-types --test verification/signals.test.mjs",
     "build": "npm run check && vite build",
     "desktop:build": "tauri build --no-bundle --ci",
     "windows:package": "tauri build --ci --bundles nsis -- --locked",

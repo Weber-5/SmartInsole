@@ -2,8 +2,8 @@ use super::*;
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
-const LEFT: &str = "R,0,1,2,3,4,5,6,7,8,9,10,11,3.80\r\n";
-const RIGHT: &str = "L,-1,0,1,2,3,4,5,6,7,8,9,10,3.87\r\n";
+const LEFT: &str = "R,0.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,7.000000,8.000000,9.000000,10.000000,11.000000,3.80\r\n";
+const RIGHT: &str = "L,-1.000000,0.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,7.000000,8.000000,9.000000,10.000000,3.87\r\n";
 
 fn source() -> Source {
     Source {
@@ -13,6 +13,7 @@ fn source() -> Source {
         origin: Instant::now(),
         sequence: 5,
         partial: false,
+        prior_conflict: None,
         actual: super::super::tests::config(),
     }
 }
@@ -101,6 +102,7 @@ async fn six_points_each_side_and_two_feet_share_one_unmodified_stream() {
         assert_eq!(h["schema"], "smartsole.serial.diagnostic.v2");
         assert_eq!(h["wireToFoot"], json!({"L":"R", "R":"L"}));
         assert_eq!(h["sideVerified"], false);
+        assert!(h.get("priorConflict").is_none());
         assert_eq!(h["firmware"], "未知");
         assert_eq!(h["connectionEpoch"], epoch.to_string());
         assert_eq!(h["previousConnectionEpoch"], previous.to_string());

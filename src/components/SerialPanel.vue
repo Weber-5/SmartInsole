@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RefreshCw } from '@lucide/vue'
+import { preferences } from '../preferences'
 import { errorMessage } from '../native'
 import {
   bits, configText, flow, isSampling, listPorts, parity, preset, serialAction, stop,
@@ -12,18 +13,23 @@ import SerialReadings from './SerialReadings.vue'
 import SerialRate from './SerialRate.vue'
 import SerialSample from './SerialSample.vue'
 
-const props = defineProps<{ status: SerialStatus | null | undefined; directory: string }>()
+const props = defineProps<{ status: SerialStatus | null | undefined; directory: string; recording: boolean }>()
 const sampling = computed(() => isSampling(props.status))
 const ports = ref<Port[]>([])
-const name = ref('')
+const name = ref(preferences.value.port?.name ?? '')
 const choice = computed(() => ports.value.find((p) => p.name === name.value))
-const config = ref<Config>({ ...preset })
+const config = ref<Config>({ ...preferences.value.serial })
+watch(preferences, (value) => {
+  if (locked.value) return
+  name.value = value.port?.name ?? ''
+  config.value = { ...value.serial }
+})
 const refreshing = ref(false)
 const pending = ref(false)
 const problem = ref('')
 const locked = computed(() => ['opening', 'connected', 'closing'].includes(props.status?.phase ?? ''))
 const phases = {
-  opening: '正在打开串口…', connected: '串口已打开 · 足侧待核验',
+  opening: '正在打开串口…', connected: '串口已打开',
   closing: '正在等待驱动释放端口…', disconnected: '串口已断开', failed: '串口连接失败',
 }
 const invalidBaud = computed(() => {
@@ -38,7 +44,7 @@ const invalid = computed(() => {
 })
 
 watch(() => props.status?.epoch, () => {
-  if (props.status) {
+  if (props.status && locked.value) {
     name.value = props.status.port.name
     config.value = { ...props.status.requested }
   }
@@ -52,7 +58,9 @@ async function refresh() {
   try {
     const next = await listPorts()
     ports.value = next
-    if (name.value && (!choice.value || (before && before.description !== choice.value.description))) {
+    const preferred = preferences.value.port
+    if (name.value && (!choice.value || (before && before.description !== choice.value.description)
+      || (preferred?.name === name.value && preferred.description !== choice.value.description))) {
       name.value = ''
       problem.value = '原串口已移除或设备信息有变化，请核对后重新选择。'
     }
@@ -162,8 +170,9 @@ onMounted(refresh)
         </p>
       </template>
     </div>
-    <SerialRate :status="status" :pending="pending" :locked="sampling" @send="perform" />
-    <SerialSample :status="status" :pending="pending" :directory="directory" @send="perform" />
+    <SerialRate :status="status" :pending="pending" :locked="sampling || recording" @send="perform" />
+    <p v-if="recording && !sampling" class="hint">试次期间不能另开留样。如需单独保留原文，请先结束并保存试次，再在断开前选择「准备留样 → 排查原文」。</p>
+    <SerialSample v-else :status="status" :pending="pending" :directory="directory" @send="perform" />
     <SerialReadings v-if="status?.phase === 'connected' && status.readings" :summary="status.readings" />
     <RawPreview v-if="status?.phase === 'connected' && status.preview" :key="status.epoch"
       :source="status.port.name" :epoch="status.epoch" :data="status.preview" @visibility="togglePreview" />
