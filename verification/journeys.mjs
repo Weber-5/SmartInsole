@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { get, put, launch, shutdown } from './desktop.mjs'
-import { reviewFiles } from './fixtures/ble-review.mjs'
 
 const control = (page, name) => page.getByRole('button', { name, exact: true })
 const dialog = (page) => page.getByRole('dialog', { name: '设置' })
@@ -223,14 +222,20 @@ export async function serial(run, session) {
   const pick = (name) => panel.getByRole('combobox', { name, exact: true })
   const baud = panel.getByRole('spinbutton', { name: '波特率 (bit/s)' })
   const connect = control(page, '连接串口')
-  const listStatus = panel.getByRole('status', { name: '串口列表状态' })
+  for (const name of ['恢复 4.0 预设', '核对串口文本', '准备留样', '足侧与通道核验']) {
+    assert.equal(await control(page, name).count(), 0)
+  }
+  assert.equal(await panel.getByRole('status', { name: '串口列表状态' }).count(), 0)
+  assert.doesNotMatch(await panel.innerText(), /请插入接收器|先连接主机|逐脚采样率|留样|核对串口文本/)
+  assert.equal(await connect.getAttribute('form'), 'serial-connect')
   const windowsPorts = () => execFileSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', '[System.IO.Ports.SerialPort]::GetPortNames()'],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 },
   ).trim().split(/\r?\n/).filter((s) => /^COM[1-9]\d*$/.test(s)).sort()
   const checkList = async () => {
-    await listStatus.filter({ hasText: /已发现|未发现/ }).waitFor()
+    await pick('串口').locator('option[disabled]').filter({ hasText: /选择接收器端口|未发现串口/ })
+      .waitFor({ state: 'attached' })
     const names = await pick('串口').locator('option:not([disabled])').evaluateAll(
       (options) => options.map((o) => o.value).sort(),
     )
@@ -264,7 +269,7 @@ export async function serial(run, session) {
     }
   } else {
     assert(await pick('串口').isDisabled())
-    assert.match(await listStatus.innerText(), /检查驱动/)
+    assert.equal(await pick('串口').locator('option:checked').innerText(), '未发现串口')
   }
   run.log('edit-port', { baud: 0, expect: 'rejected' })
   await baud.fill('0')
@@ -281,11 +286,13 @@ export async function serial(run, session) {
   await pick('数据位').selectOption('Seven')
   assert.equal(await connect.isEnabled(), initial.length > 0)
   await capture(run, page, '32-serial-edited')
-  await click(run, page, '恢复 4.0 预设')
+  await click(run, page, '实时监测')
+  await click(run, page, '查看设备')
+  await checkList()
   await checkPreset()
   assert.equal(await page.getByRole('alert').count(), 0)
   await page.getByText('原始字节预览', { exact: true }).waitFor()
-  await capture(run, page, '33-serial-restored')
+  await capture(run, page, '33-serial-defaults')
   const original = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
   await page.setViewportSize({ width: 900, height: 560 })
   await capture(run, page, '34-serial-compact')
@@ -294,6 +301,52 @@ export async function serial(run, session) {
   await click(run, page, '实时监测')
   await atWorkspace(session, '实时监测')
   assert.deepEqual(files(run), [], 'Configuring serial diagnostics cannot create a trial')
+}
+
+async function checkInView(run, element, name) {
+  const box = await element.evaluate((node) => {
+    const { top, bottom, left, right } = node.getBoundingClientRect()
+    return { top, bottom, left, right, width: innerWidth, height: innerHeight }
+  })
+  run.log('in-view', { name, ...box })
+  assert(box.top >= 0 && box.left >= 0 && box.bottom <= box.height && box.right <= box.width,
+    name + ' clipped: ' + JSON.stringify(box))
+}
+
+export async function frequency(run, session) {
+  const { page } = session
+  await atWorkspace(session, '实时监测')
+  await click(run, page, '设备管理')
+  const panel = page.getByRole('region', { name: '串口接收器' })
+  const rate = panel.getByRole('spinbutton', { name: '采样频率 (Hz)', exact: true })
+  const send = control(panel, '发送')
+  await rate.waitFor()
+  assert.equal(await rate.inputValue(), '100')
+  assert.equal(await rate.getAttribute('min'), '1')
+  assert.equal(await rate.getAttribute('max'), '100')
+  assert.equal(await rate.getAttribute('step'), '1')
+  assert.equal(await panel.getByRole('checkbox').count(), 0)
+  assert.equal(await control(panel, '查询采样率').count(), 0)
+  assert.equal(await control(panel, '设置采样率').count(), 0)
+  for (const [value, invalid] of [['0', true], ['101', true], ['2.5', true], ['', true], ['1', false], ['50', false], ['100', false]]) {
+    await rate.fill(value)
+    assert.equal(await rate.getAttribute('aria-invalid'), String(invalid))
+    assert(await send.isDisabled(), 'no connected source must prevent writing')
+  }
+  await rate.press('Enter')
+  assert(await control(page,'连接串口').isDisabled())
+  await capture(run, page, '50-rate-no-source')
+  const original = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+  await page.setViewportSize({width: 900, height:560})
+  await send.scrollIntoViewIfNeeded()
+  await checkInView(run, rate, 'rate-input')
+  await checkInView(run, send, 'rate-send')
+  await checkInView(run, control(page, '连接串口'), 'connect')
+  await capture(run, page, '51-frequency-compact')
+  await page.setViewportSize(original)
+  await click(run, page, '实时监测')
+  await atWorkspace(session, '实时监测')
+  assert.deepEqual(files(run), [])
 }
 
 export async function bluetooth(run, session) {
@@ -308,13 +361,10 @@ export async function bluetooth(run, session) {
   assert.equal(await control(page, '蓝牙').getAttribute('aria-pressed'), 'true')
   assert(await control(page, '连接设备').isDisabled())
   assert(await selection.isDisabled())
-  await page.getByText(join(run.data, 'diagnostics'), { exact: true }).waitFor()
   await capture(run, page, '40-ble-ready')
-  const help = page.getByText('如何核对原始通知与六点留样', { exact: true })
-  await help.click()
-  await page.getByText(/通知或指示特征/).waitFor()
-  await capture(run, page, '41-ble-guide')
-  await help.click()
+  assert.equal(await page.getByRole('region', { name: '本地诊断留样' }).count(), 0)
+  assert.equal(await control(page, '还原蓝牙留样').count(), 0)
+  assert.equal(await control(page, '足侧与通道核验').count(), 0)
   const scan = async () => {
     await click(run, page, '扫描设备')
     await status.filter({ hasText: /正在扫描|扫描失败/ }).waitFor({ timeout: 10000 })
@@ -355,135 +405,6 @@ export async function bluetooth(run, session) {
   return restart
 }
 
-// These are the two published manual examples, through the real read-only
-// text inspector. Do not feed fixtures to a port or an application subscription.
-export async function receiver(run, session) {
-  const { page } = session
-  await atWorkspace(session, '实时监测')
-  await click(run, page, '查看设备')
-  await click(run, page, '串口')
-  await click(run, page, '核对串口文本')
-  const inspector = page.getByRole('dialog', { name: '离线文本核对' })
-  const input = inspector.getByRole('textbox', { name: '串口原文' })
-  const output = inspector.getByRole('region', { name: '文本核对结果' })
-  const [wireL, wireR] = readFileSync(new URL('./fixtures/rf-bm-2642.txt', import.meta.url), 'utf8').trim().split(/\r?\n/)
-  assert(wireL.startsWith('L,') && wireR.startsWith('R,'))
-  assert(await control(page, '核对文本').isDisabled())
-  const check = async (text) => {
-    run.log('inspect-offline-text', { source: 'manual / validation cases', lines: text.split('\n').length })
-    await input.fill(text)
-    await output.waitFor({ state: 'hidden' })
-    await click(run, page, '核对文本')
-    await output.waitFor()
-  }
-  await check([wireR, wireR, 'RATE=100', wireL, 'OK RATE=50', 'ERR RATE'].join('\n'))
-  assert.match(await output.innerText(), /调频回复 3 · 异常 0/)
-  assert.match(await output.innerText(), /左脚对应 R 报文，右脚对应 L 报文/)
-  for (const [side, count] of [['左脚', 2], ['右脚', 1]]) {
-    const region = output.getByRole('region', { name: side + '诊断' })
-    assert((await region.innerText()).includes(count + ' 行'))
-    assert((await region.innerText()).includes('3.87 V'))
-  }
-  const cells = (name, side) => output.getByRole('table', { name }).getByRole('row', { name: new RegExp(side) }).getByRole('cell').allTextContents()
-  for (const [side, line] of [['左脚',wireR], ['右脚',wireL]]) {
-    assert.deepEqual(await cells('六轴原始信号', side), line.split(',').slice(1,7))
-    assert.deepEqual(await cells('FSR 原始电压（V）', side), line.split(',').slice(7,13))
-  }
-  assert.doesNotMatch(await output.innerText(), /Hz|kPa|%|kg/)
-  await capture(run, page, '50-receiver-text')
-  await check([wireL.replace('3.274212','NaN'),wireR.replace('3.282271',''),wireL].join('\n'))
-  assert.match(await output.innerText(), /异常 2/)
-  assert.match(await output.innerText(), /存在空字段/)
-  assert.match(await output.getByRole('region', { name: '左脚诊断' }).innerText(), /无有效行/)
-  assert.match(await output.getByRole('region', { name: '右脚诊断' }).innerText(), /3\.87 V/)
-  assert.deepEqual(await cells('FSR 原始电压（V）', '右脚'), wireL.split(',').slice(7,13))
-  await capture(run, page, '51-receiver-recovery')
-  const original = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
-  await page.setViewportSize({ width: 900, height: 560 })
-  assert(await inspector.evaluate((el) => el.scrollWidth <= el.clientWidth))
-  await capture(run, page, '52-receiver-compact')
-  await page.setViewportSize(original)
-  // Pasted text has explicit line boundaries. A missing tag on its first
-  // row remains an error even when the next row is a valid observation.
-  await check([wireL.slice(2), wireR].join('\n'))
-  assert.match(await output.innerText(), /足侧须为 L 或 R/)
-  assert.match(await output.innerText(), /异常 1/)
-  assert.match(await output.getByRole('region', { name: '右脚诊断' }).innerText(), /无有效行/)
-  assert.deepEqual(await cells('FSR 原始电压（V）', '左脚'), wireR.split(',').slice(7,13))
-  await capture(run, page, '56-receiver-missing-side')
-  // A paste cannot establish a live two-foot burst. Only standalone rows count.
-  await check([wireL, wireR, wireL.slice(0,9) + wireR, wireR, wireL.slice(9)].join('\n'))
-  assert.match(await output.innerText(), /异常 2/)
-  assert.match(await output.innerText(), /足侧须为 L 或 R/)
-  assert.match(await output.getByRole('region', { name: '左脚诊断' }).innerText(), /2 行/)
-  assert.match(await output.getByRole('region', { name: '右脚诊断' }).innerText(), /1 行/)
-  await capture(run, page, '57-receiver-interleaved-text')
-  await check([wireR.replace(',-0.980713', ',7,-0.980713'), wireL.slice(1), wireL, wireR].join('\n'))
-  assert.match(await output.innerText(), /异常 2/)
-  assert.match(await output.innerText(), /足侧须为 L 或 R/)
-  assert.doesNotMatch(await output.innerText(), /核验已锁定|串口报文 · 仅供诊断/)
-  for (const [side, line] of [['左脚',wireR], ['右脚',wireL]]) {
-    assert.match(await output.getByRole('region', { name: side + '诊断' }).innerText(), /1 行/)
-    assert.deepEqual(await cells('FSR 原始电压（V）', side), line.split(',').slice(7,13))
-  }
-  await capture(run, page, '58-receiver-empty-tag')
-  await check([wireL, wireR.replace('-0.980713', '-0980713'), wireL.replace('3.274212', '3274212'),
-    wireR, wireL.replace('3.87', '87')].join('\n'))
-  assert.match(await output.innerText(), /异常 3/)
-  assert.match(await output.innerText(), /小数格式异常/)
-  for (const [side, line] of [['左脚', wireR], ['右脚', wireL]]) {
-    assert.match(await output.getByRole('region', { name: side + '诊断' }).innerText(), /1 行/)
-    assert.deepEqual(await cells('六轴原始信号', side), line.split(',').slice(1,7))
-    assert.deepEqual(await cells('FSR 原始电压（V）', side), line.split(',').slice(7,13))
-    assert.match(await output.getByRole('region', { name: side + '诊断' }).innerText(), /3\.87 V/)
-  }
-  await capture(run, page, '59-receiver-damaged-decimals')
-  await check(wireL.split(',').slice(1,13).join(','))
-  assert.match(await output.innerText(), /旧版 12 字段行/)
-  // Untrusted pasted text stays in the editor. It cannot create DOM content,
-  // attach to a device or grant a one-shot rate command.
-  const origin = page.url()
-  await check('<strong id="external-result">检查</strong>\nRATE=50\nOK RATE=50')
-  assert.equal(await page.locator('#external-result').count(), 0)
-  assert.match(await output.innerText(), /调频回复 2 · 异常 1/)
-  assert.doesNotMatch(await output.innerText(), /external-result/)
-  assert.equal(page.url(), origin)
-  assert.equal(page.context().pages().length, 1)
-  assert.deepEqual(files(run), [])
-  await capture(run, page, '55-text-only')
-  await page.keyboard.press('Escape')
-  await inspector.waitFor({ state: 'hidden' })
-  await click(run, page, '核对串口文本')
-  assert.equal(await input.inputValue(), '')
-  assert.equal(await output.count(), 0)
-  await click(run, page, '关闭文本核对')
-  const toggle = page.getByText('逐脚采样率', { exact: true })
-  await toggle.click()
-  assert(await page.getByText(/^调频目标\s*未确认$/).isVisible())
-  const rateInput = page.getByRole('spinbutton', { name: '期望采样率 (Hz)' })
-  const guard = page.getByRole('checkbox', { name: /只有目标鞋垫供电/ })
-  const rateStatus = page.getByRole('status', { name: '调频状态' })
-  assert.match(await rateStatus.innerText(), /先确认单脚有效数据/)
-  assert.equal(await rateInput.inputValue(), '100')
-  for (const value of ['0','101','1.5','1','50','100']) {
-    await rateInput.fill(value)
-    const invalid = ['0','101','1.5'].includes(value)
-    assert.equal(await rateInput.getAttribute('aria-invalid'), String(invalid))
-    assert.equal(await page.getByText(/采样率须为/).count(), Number(invalid))
-    assert(await guard.isDisabled())
-    assert(await control(page, '查询采样率').isDisabled())
-    assert(await control(page, '设置采样率').isDisabled())
-    run.log('rate-editor', { value, invalid, noDevice: true })
-    await control(page, '设置采样率').scrollIntoViewIfNeeded()
-    if (value === '101') await capture(run, page, '53-rate-invalid')
-  }
-  await capture(run, page, '54-rate-no-source')
-  await toggle.click()
-  await click(run, page, '实时监测')
-  await atWorkspace(session, '实时监测')
-  assert.deepEqual(files(run), [])
-}
-
 export async function graphics(run, session) {
   const before = files(run)
   await shutdown(run, session, { viaUI: true })
@@ -518,133 +439,6 @@ export async function graphics(run, session) {
   return restart
 }
 
-export async function sampling(run, session) {
-  const { page } = session
-  await atWorkspace(session, '实时监测')
-  await click(run, page, '设备管理')
-  await click(run, page, '串口')
-  await click(run, page, '准备留样')
-  const panel = page.getByRole('region', { name: '串口原始留样' })
-  const modes = panel.getByRole('group', { name: '留样方式' })
-  const condition = panel.getByRole('status', { name: '留样条件' })
-  const confirmation = panel.getByRole('checkbox')
-  const hardware = panel.getByRole('textbox', { name: '硬件版本' })
-  const firmware = panel.getByRole('textbox', { name: '固件版本' })
-  assert.equal(await modes.locator('[aria-pressed="true"]').count(), 0)
-  assert(await confirmation.isDisabled())
-  assert(await control(page, '开始串口留样').isDisabled())
-  assert.equal(await control(page, '打开留样目录').count(), 0)
-  await panel.getByText(join(run.data, 'diagnostics'), { exact: true }).waitFor()
-  await capture(run, page, '70-sample-options')
-  for (const [name, hint] of [
-    ['右脚六点', '只给右脚供电，核对 L 报文'], ['左脚六点', '只给左脚供电，核对 R 报文'],
-    ['双足同口', '同时收到 L 和 R'], ['排查原文', '文件标为不完整'],
-  ]) {
-    await click(run, page, name)
-    assert.equal(await control(page, name).getAttribute('aria-pressed'), 'true')
-    assert.equal(await modes.locator('[aria-pressed="true"]').count(), 1)
-    assert((await panel.innerText()).includes(hint))
-    assert.match(await condition.innerText(), /先连接主机串口/)
-    assert(await confirmation.isDisabled())
-    assert(await control(page, name === '排查原文' ? '开始保留原文' : '开始串口留样').isDisabled())
-    // The collapsed instructions describe a successful save. Verify the
-    // actual receipt region and live controls separately from this help text.
-    assert.doesNotMatch(await panel.ariaSnapshot(), /已保存并回读|留样中|已保留不完整片段/)
-    assert.equal(await panel.getByRole('region', { name: '本次运行的串口留样', includeHidden: true }).count(), 0)
-    assert.equal(await panel.getByRole('button', { name: /^停止并/ }).count(), 0)
-    assert.deepEqual(files(run), [])
-    if (name === '双足同口') await capture(run, page, '71-sample-both')
-    if (name === '排查原文') {
-      assert.match(await panel.innerText(), /首次冲突和前一条异常的脱敏结构/)
-      assert.match(await confirmation.ariaSnapshot(), /同意保留排查片段和脱敏结构/)
-      await capture(run, page, '75-sample-raw')
-    }
-  }
-  await hardware.fill('not/a/version')
-  assert.equal(await hardware.getAttribute('aria-invalid'), 'true')
-  await panel.getByRole('alert').filter({ hasText: '请勿填写地址' }).waitFor()
-  await hardware.fill('RF-BM-2642')
-  await firmware.fill('0000.0000.0000')
-  assert.equal(await firmware.getAttribute('aria-invalid'), 'true')
-  await capture(run, page, '72-sample-metadata')
-  await firmware.fill('v4.0')
-  assert.equal(await panel.getByRole('alert').count(), 0)
-  assert.equal(await firmware.getAttribute('maxlength'), '32')
-  await click(run, page, '右脚六点')
-  await panel.getByText('如何按压和保存', { exact: true }).click()
-  await panel.getByText(/点位顺序不代表 FSR/).waitFor()
-  await capture(run, page, '73-sample-guide')
-  const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
-  await page.setViewportSize({ width: 900, height: 560 })
-  await control(page, '开始串口留样').scrollIntoViewIfNeeded()
-  await capture(run, page, '74-sample-compact')
-  assert(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth))
-  assert(await page.getByRole('main').evaluate((el) => el.scrollWidth <= el.clientWidth))
-  await page.setViewportSize(viewport)
-  await click(run, page, '收起留样')
-  await modes.waitFor({ state: 'hidden' })
-  await click(run, page, '蓝牙')
-  await click(run, page, '串口')
-  await click(run, page, '准备留样')
-  assert.equal(await hardware.inputValue(), '')
-  assert.equal(await firmware.inputValue(), '')
-  assert.equal(await modes.locator('[aria-pressed="true"]').count(), 0)
-  assert(await control(page, '开始串口留样').isDisabled())
-  await click(run, page, '实时监测')
-  await atWorkspace(session, '实时监测')
-  assert.deepEqual(files(run), [], 'No device, no diagnostic file or trial')
-  run.log('sample-guards', { opened: false, sampling: false, hardwareVerified: false })
-}
-
-export async function binding(run, session) {
-  const { page } = session
-  await atWorkspace(session, '实时监测')
-  await click(run, page, '设备管理')
-  await click(run, page, '串口')
-  await click(run, page, '核对串口文本')
-  const input = page.getByRole('textbox', { name: '串口原文' })
-  const rows = readFileSync(new URL('./fixtures/rf-bm-2642.txt', import.meta.url), 'utf8')
-  await input.fill(rows)
-  await click(run, page, '核对文本')
-  await page.getByRole('region', { name: '文本核对结果' }).waitFor()
-  await click(run, page, '关闭文本核对')
-  const original = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
-  const view = page.getByRole('dialog', { name: '足侧与通道核验' })
-  for (const source of ['串口', '蓝牙']) {
-    await click(run, page, source)
-    await click(run, page, '足侧与通道核验')
-    await view.getByText(source + ' · 双脚未就绪', { exact: true }).waitFor()
-    assert.doesNotMatch(await view.innerText(), /已核验|Hz|[0-9] V|已保存/)
-    for (const side of ['左脚', '右脚']) {
-      const panel = view.getByRole('region', { name: side + '通道' })
-      await panel.getByText('未连接', { exact: true }).waitFor()
-      assert(await control(panel, side + '空载开始核验').isDisabled())
-      assert.equal(await control(panel, '确认' + side + '并保存').count(), 0)
-      for (let n = 1; n <= 6; n++) {
-        const point = control(panel, side + ' P' + n)
-        assert(await point.isDisabled())
-        assert.equal(await point.getAttribute('aria-pressed'), 'false')
-        assert.match(await point.innerText(), /—/)
-      }
-    }
-    assert(await view.evaluate((el) => el.scrollWidth <= el.clientWidth))
-    if (source === '串口') {
-      await capture(run, page, '90-binding-serial')
-      await page.keyboard.press('Escape')
-      await page.setViewportSize({ width: 900, height: 560 })
-    } else {
-      await capture(run, page, '91-binding-ble')
-      await click(run, page, '关闭核验')
-    }
-    await view.waitFor({ state: 'hidden' })
-  }
-  await page.setViewportSize(original)
-  await click(run, page, '实时监测')
-  await atWorkspace(session, '实时监测')
-  assert.deepEqual(files(run), [], 'Pasted lines must never grant a live binding or create a receipt')
-  run.log('binding', { transports: 2, channelsPerSide: 6, verified: false, hardwareVerified: false })
-}
-
 export async function calibration(run, session) {
   const { page } = session
   await atWorkspace(session, '实时监测')
@@ -658,12 +452,15 @@ export async function calibration(run, session) {
     for (const side of ['左脚', '右脚']) {
       const panel = view.getByRole('region', { name: side + '校准' })
       assert.equal(await panel.getByText('未校准', { exact: true }).count(), 2)
-      assert.match(await panel.innerText(), /校准期间请勿触碰。检测到晃动后需静止重试/)
+      assert.match(await panel.innerText(), /移开双脚，保持空载/)
+      assert.match(await panel.innerText(), /放平后请勿触碰，晃动后静止再试/)
       for (const action of ['压力归零', 'IMU 校准']) {
         assert(await control(panel, side + action).isDisabled())
       }
     }
-    assert.match(await view.innerText(), /未做物理负载标定/)
+    assert.doesNotMatch(await view.innerText(), /六点核验|先核验|每项校准需连续静止|断开、换绑|未做物理负载标定|留样/)
+    assert.equal(await control(view, '打开校准目录').count(), 1)
+    assert.equal(await control(page, '足侧与通道核验').count(), 0)
     assert.doesNotMatch(await view.innerText(), /已校准|版本 |[0-9] V/)
     assert(await view.evaluate((el) => el.scrollWidth <= el.clientWidth))
     if (source === '串口') {
@@ -713,7 +510,7 @@ export async function trial(run, session) {
   await atWorkspace(session, '设备管理')
   await click(run, page, '实时监测')
   await click(run, page, '继续填写试次')
-  await view.getByText(/先在设备管理完成/).waitFor()
+  await view.getByText(/等待[左右]脚数据/).waitFor()
   assert.equal(await subject.inputValue(), '0012')
   assert.equal(await number.inputValue(), '03')
   assert(await raw.isChecked())
@@ -745,87 +542,6 @@ export async function trial(run, session) {
   await atWorkspace(session, '实时监测')
   assert.deepEqual(files(run), [], 'Preflight, cancellation and navigation must not create a trial')
   run.log('trial', { preflight: 'no-device', records: 0, hardwareVerified: false })
-}
-
-export async function review(run, session) {
-  const { page } = session
-  await atWorkspace(session, '实时监测')
-  await click(run, page, '设备管理')
-  await click(run, page, '蓝牙')
-  await click(run, page, '还原蓝牙留样')
-  const view = page.getByRole('dialog', { name: '蓝牙留样还原' })
-  const select = view.getByRole('combobox', { name: '蓝牙留样文件' })
-  const submit = '按 14 字段还原'
-  await view.getByText('暂无完整蓝牙留样', { exact: true }).waitFor({ state: 'attached' })
-  assert(await select.isDisabled() && await control(view, submit).isDisabled())
-  assert(!files(run).includes('diagnostics'))
-  await page.keyboard.press('Escape')
-  await view.waitFor({ state: 'hidden' })
-  const fixture = reviewFiles(run)
-  await click(run, page, '还原蓝牙留样')
-  await select.selectOption(fixture.bad)
-  assert.equal(await select.locator('option:not([disabled])').count(), 2)
-  await click(run, view, submit)
-  await view.getByRole('alert').filter({ hasText: '无法核实' }).waitFor()
-  await capture(run, page, '80-review-invalid')
-  await select.selectOption(fixture.id)
-  await click(run, view, submit)
-  const stats = view.getByRole('status', { name: '还原统计' })
-  await stats.filter({ hasText: /13 条通知 · 259 帧 · 异常 2 · 连接提示 1 · 调频回复 0/ }).waitFor()
-  const volts = view.getByRole('table', { name: '六路原始电压' })
-  const imu = view.getByRole('table', { name: '六轴原始信号' })
-  assert.deepEqual(await volts.getByRole('columnheader').allTextContents(),
-    Array.from({ length: 6 }, (_, i) => 'P' + (i + 1) + ' (V)'))
-  assert.deepEqual(await imu.getByRole('columnheader').allTextContents(),
-    ['AX (g)', 'AY (g)', 'AZ (g)', 'GX (°/s)', 'GY (°/s)', 'GZ (°/s)'])
-  const values = fixture.first.split(',')
-  assert.deepEqual(await volts.getByRole('cell').allTextContents(), values.slice(7, 13))
-  assert.deepEqual(await imu.getByRole('cell').allTextContents(), values.slice(1, 7))
-  assert.equal(await view.locator('code').innerText(), fixture.first + '\\r\\n')
-  const text = await view.innerText()
-  assert.match(text, /留样选择 · 右脚/)
-  assert.match(text, /第 1 行 · 跨标记 · 报文 L/)
-  assert.match(text, /原文第 2 行 · 通知/)
-  assert.match(text, /电池 3.87 V/)
-  assert.match(text, /9007199254740993–9007199254740994 · 记录 5 · 块内第 1 行 · rxNs 4000000 · unixMs 1800000000004/)
-  assert.doesNotMatch(text, /kPa|\bkg\b|\bN\b/)
-  await capture(run, page, '81-review-data')
-  await click(run, view, '下一行')
-  await view.getByText(/第 2 行 · 第 1 点按下/).waitFor()
-  await view.getByText(/块内第 2 行 · rxNs 4000000/).waitFor()
-  await click(run, view, '下一异常行')
-  await view.getByRole('alert').filter({ hasText: '字段数不等于 14' }).waitFor()
-  assert.equal(await view.getByRole('table').count(), 0)
-  await capture(run, page, '82-review-error')
-  await click(run, view, '下一异常行')
-  await view.getByText(/第 260 行/).waitFor()
-  await view.getByRole('alert').filter({ hasText: '未知提示或文本' }).waitFor()
-  await click(run, view, '下一行')
-  await view.getByText(/第 261 行/).waitFor()
-  assert(await control(view, '下一行').isDisabled())
-  assert.deepEqual(await volts.getByRole('cell').allTextContents(), values.slice(7, 13))
-  await view.getByRole('spinbutton', { name: '留样行号' }).fill('257')
-  await click(run, view, '跳转')
-  await click(run, view, '上一行')
-  await view.getByText(/第 256 行/).waitFor()
-  await view.getByRole('combobox', { name: '跳到标记后首帧' }).selectOption({ label: '第 1 点按下' })
-  await view.getByText(/第 2 行 · 第 1 点按下/).waitFor()
-  const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
-  await page.setViewportSize({ width: 900, height: 560 })
-  await capture(run, page, '83-review-compact')
-  assert(await view.evaluate((el) => el.scrollWidth <= el.clientWidth))
-  await page.setViewportSize(size)
-  await view.locator('summary').click()
-  await view.getByText('留样 T04-' + fixture.id + '.jsonl', { exact: true }).waitFor()
-  await select.selectOption(fixture.bad)
-  assert.equal(await view.getByRole('table').count(), 0)
-  await click(run, view, '关闭留样还原')
-  await view.waitFor({ state: 'hidden' })
-  await page.getByRole('status', { name: '扫描状态' }).filter({ hasText: '等待扫描' }).waitFor()
-  await click(run, page, '实时监测')
-  await atWorkspace(session, '实时监测')
-  assert.equal(readFileSync(fixture.path, 'utf8'), fixture.text)
-  run.log('review', { fixture: 'rf-bm-2642', frames: 259, invalid: 2, hardwareVerified: false })
 }
 
 export async function history(run, session) {
@@ -901,7 +617,8 @@ export async function dual(run, session) {
   await click(run, base, '核对点位')
   const layout = base.getByRole('dialog', { name: '核对鞋垫点位' })
   await layout.getByText(/273 mm.*95.5 mm/).waitFor()
-  await layout.getByText(/六点核验后默认按原图纸预览/).waitFor()
+  assert.equal(await layout.getByText('等待有效数据', { exact: true }).count(), 2)
+  assert.doesNotMatch(await layout.innerText(), /六点核验|已核验/)
   for (const foot of ['左脚', '右脚']) {
     assert(await control(layout, '确认' + foot + '与图一致').isDisabled())
     assert.equal(await layout.getByRole('img', { name: foot + '六点位置' }).locator('circle').count(), 6)
@@ -915,7 +632,7 @@ export async function dual(run, session) {
   await form.getByLabel('受试者编号', { exact: true }).fill('双脚预检')
   await click(run, form, '双脚')
   await form.getByText(/双脚并发录制待实机核对/).waitFor()
-  assert.equal(await form.getByText(/先在设备管理完成/).count(), 2)
+  assert.equal(await form.getByText(/等待[左右]脚数据/).count(), 2)
   await form.getByRole('checkbox', { name: '仅采集原始数据' }).check()
   await click(run, form, '预检')
   await form.getByRole('alert').filter({ hasText: '请连接所选脚' }).waitFor()
@@ -1076,10 +793,13 @@ export async function preferences(run, session) {
   const prefs = join(run.data, 'preferences.json')
   await click(run, page, '设置')
   const view = dialog(page)
-  await click(run, view, '连接与采集')
-  const baud = view.getByLabel('默认波特率', { exact: false })
-  await baud.fill('0')
-  await view.getByRole('alert').filter({ hasText: '波特率' }).waitFor()
+  assert.equal(await control(view, '连接与采集').count(), 0)
+  assert.equal(await view.getByRole('group', { name: '设置分类' }).getByRole('button').count(), 3)
+  assert.equal(await view.getByLabel('默认波特率', { exact: false }).count(), 0)
+  await click(run, view, '保存与导出')
+  await view.getByLabel('长记录分卷').selectOption('minutes')
+  await view.getByLabel('每卷时长').fill('0')
+  await view.getByRole('alert').waitFor()
   assert(await control(view, '保存').isDisabled())
   await click(run, view, '恢复默认')
   await click(run, view, '显示与外观')
@@ -1101,7 +821,7 @@ export async function preferences(run, session) {
   assert.equal(option.refreshMs, 500)
   assert.equal(option.millivolts, true)
   assert.equal(option.format, 'xlsx')
-  assert.equal(option.autoReconnect, false)
+  for (const key of ['autoReconnect', 'transport', 'port', 'serial']) assert(!Object.hasOwn(option, key))
   assert.deepEqual(option.division, { minutes: 10 })
   await shutdown(run, session, { viaUI: true })
   const restart = await launch(run)
@@ -1398,5 +1118,5 @@ async function delivery(run, session) {
   return restart
 }
 
-export const journeys = { startup, navigation, serial, receiver, sampling, binding, calibration, trial, bluetooth, settings, graphics, review, history, dual, timeline, continuity, preferences, playback, csv, xlsx, recovery, delivery }
+export const journeys = { startup, navigation, serial, frequency, calibration, trial, bluetooth, settings, graphics, history, dual, timeline, continuity, preferences, playback, csv, xlsx, recovery, delivery }
 export { capture }

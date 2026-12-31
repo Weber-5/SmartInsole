@@ -417,7 +417,7 @@ fn create(record: &Recording, first: Sample) -> Result<(Connection, tempfile::Na
         "schema":"smartsole.trial.v4", "appVersion":env!("CARGO_PKG_VERSION"), "trialId":record.id,
         "partNo":1, "hostSession":record.host, "subject":d.subject, "number":d.number,
         "activity":d.activity, "note":d.note, "side":d.side, "rawOnly":d.raw_only,
-        "preferences":record.options.snapshot(),
+        "preferences":record.options,
         "devices":record.devices, "protocol":"tagged-ascii-14",
         "layout":"P1-P6 = FSR0-FSR5", "clock":"host monotonic ns, frame end", "axes":"XYZ",
         "units":{"pressure":"V","acceleration":"g","gyro":"°/s","battery":"V"},

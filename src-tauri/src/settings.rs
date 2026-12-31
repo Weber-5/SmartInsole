@@ -1,9 +1,7 @@
-use crate::serial::{Config, Port};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use tokio_serial::{DataBits, FlowControl, Parity, StopBits};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,13 +12,6 @@ enum Appearance {
     System,
     Light,
     Dark,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Transport {
-    Serial,
-    Ble,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -49,10 +40,6 @@ pub struct Thresholds {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Experiment {
-    transport: Transport,
-    port: Option<Port>,
-    serial: Config,
-    auto_reconnect: bool,
     format: Format,
     seconds: u32,
     refresh_ms: u32,
@@ -64,16 +51,6 @@ pub struct Experiment {
 impl Default for Experiment {
     fn default() -> Self {
         Self {
-            transport: Transport::Serial,
-            port: None,
-            auto_reconnect: false,
-            serial: Config {
-                baud_rate: 512000,
-                data_bits: DataBits::Eight,
-                parity: Parity::None,
-                stop_bits: StopBits::One,
-                flow_control: FlowControl::None,
-            },
             format: Format::Csv,
             seconds: 10,
             refresh_ms: 160,
@@ -91,16 +68,6 @@ impl Experiment {
     fn valid(&self) -> bool {
         matches!(self.seconds, 5 | 10 | 30)
             && matches!(self.refresh_ms, 160 | 500)
-            && self.serial.supported()
-            && self.port.as_ref().is_none_or(|p| {
-                p.name.strip_prefix("COM").is_some_and(|v| {
-                    !v.starts_with('0')
-                        && !v.is_empty()
-                        && v.bytes().all(|b| b.is_ascii_digit())
-                        && v.len() <= 10
-                }) && p.description.len() <= 2048
-            })
-            && (!self.auto_reconnect || self.port.is_some() && self.transport == Transport::Serial)
             && self.gait.is_none_or(|g| {
                 g.off_mv < g.on_mv
                     && g.on_mv <= 19800
@@ -112,14 +79,6 @@ impl Experiment {
                 Some(Division::Minutes(n)) => (1..=1440).contains(&n),
                 Some(Division::Mib(n)) => (16..=16384).contains(&n),
             }
-    }
-
-    // Exclude the workstation's port description. The actual endpoint is
-    // already pinned by the selected device in the trial snapshot.
-    pub fn snapshot(&self) -> serde_json::Value {
-        let mut v = serde_json::json!(self);
-        v.as_object_mut().unwrap().remove("port");
-        v
     }
 }
 
@@ -146,7 +105,14 @@ impl Preferences {
             Err(error) => return Err(error),
             Ok(_) => {}
         }
-        let value: Self = serde_json::from_reader(fs::File::open(path)?)?;
+        // Only migrate former connection preferences on disk. IPC still rejects unknown keys.
+        let mut stored: serde_json::Value = serde_json::from_reader(fs::File::open(path)?)?;
+        if let Some(settings) = stored.get_mut("experiment").and_then(|v| v.as_object_mut()) {
+            for legacy in ["transport", "port", "serial", "autoReconnect"] {
+                settings.remove(legacy);
+            }
+        }
+        let value: Self = serde_json::from_value(stored)?;
         value.check()?;
         Ok(value)
     }
@@ -207,9 +173,6 @@ mod tests {
         prefs.experiment.seconds = 0;
         assert!(prefs.write(root.path()).is_err());
         prefs.experiment.seconds = 10;
-        prefs.experiment.auto_reconnect = true;
-        assert!(prefs.write(root.path()).is_err());
-        prefs.experiment.auto_reconnect = false;
         prefs.experiment.gait = Some(Thresholds {
             on_mv: 10,
             off_mv: 12,
@@ -218,6 +181,29 @@ mod tests {
         });
         assert!(prefs.write(root.path()).is_err());
         assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+
+    #[test]
+    fn old_connection_options_are_ignored_without_reverting_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let mut old = serde_json::json!({"appearance":"dark","experiment":Experiment::default()});
+        let exp = &mut old["experiment"];
+        exp["transport"] = "ble".into();
+        exp["port"] = serde_json::json!({"name":"COM5","description":"legacy"});
+        exp["serial"] = serde_json::json!({"baudRate":512000});
+        exp["autoReconnect"] = true.into();
+        exp["seconds"] = 30.into();
+        assert!(serde_json::from_value::<Preferences>(old.clone()).is_err());
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let prefs = Preferences::read(dir.path()).unwrap();
+        assert_eq!(prefs.appearance, Appearance::Dark);
+        assert_eq!(prefs.experiment.seconds, 30);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        prefs.write(dir.path()).unwrap();
+        let saved = fs::read_to_string(file).unwrap();
+        assert!(!saved.contains("autoReconnect") && !saved.contains("COM5"));
     }
 
     #[test]

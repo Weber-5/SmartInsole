@@ -11,21 +11,12 @@ use uuid::Uuid;
 
 const RECENT: Duration = Duration::from_secs(2);
 const REPLY_LIMIT: Duration = Duration::from_secs(3);
-const ARM_LIMIT: Duration = Duration::from_secs(30);
-
 #[derive(Deserialize, Clone, Copy, Debug)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-pub enum Request {
-    Query {
-        side: Side,
-        isolated: bool,
-    },
-    Set {
-        side: Side,
-        isolated: bool,
-        hz: u8,
-        ticket: Uuid,
-    },
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub side: Side,
+    pub hz: u8,
+    pub ticket: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -62,7 +53,7 @@ impl View {
 
     pub(super) fn rate_for(&self, side: Side) -> Option<u8> {
         self.confirmed_hz
-            .filter(|_| self.target == Some(side) && self.state == State::Confirmed)
+            .filter(|_| self.target == Some(side) && self.state == State::Accepted)
     }
 }
 
@@ -71,7 +62,6 @@ pub(super) struct Rate {
     last: Option<Instant>,
     consecutive: u32,
     pending: Option<Instant>,
-    queried: Option<Instant>,
 }
 
 impl Rate {
@@ -96,7 +86,6 @@ impl Rate {
             last: None,
             consecutive: 0,
             pending: None,
-            queried: None,
         }
     }
 
@@ -111,7 +100,6 @@ impl Rate {
         self.consecutive = 0;
         self.view.state = reason;
         self.pending = None;
-        self.queried = None;
         self.view.ticket = None;
         self.view.confirmed_hz = None;
     }
@@ -131,12 +119,6 @@ impl Rate {
             } else {
                 State::Stale
             });
-        } else if self
-            .queried
-            .is_some_and(|t| now.duration_since(t) >= ARM_LIMIT)
-        {
-            self.view.ticket = None;
-            self.queried = None;
         }
     }
 
@@ -156,9 +138,14 @@ impl Rate {
                 self.view.target = Some(side);
                 self.consecutive = self.consecutive.saturating_add(1);
                 self.last = Some(now);
-                if self.consecutive >= 2 && matches!(self.view.state, State::Waiting | State::Stale)
+                if self.consecutive >= 2
+                    && matches!(
+                        self.view.state,
+                        State::Waiting | State::Stale | State::Rejected
+                    )
                 {
                     self.view.state = State::Available;
+                    self.view.ticket = Some(Uuid::new_v4());
                 }
             }
             Packet::Notice | Packet::Bad(_) => {
@@ -178,11 +165,11 @@ impl Rate {
                     (State::Querying, Reply::Rate(hz)) => {
                         self.view.state = State::Confirmed;
                         self.view.confirmed_hz = Some(hz);
-                        self.queried = Some(now);
-                        self.view.ticket = Some(Uuid::new_v4());
+                        self.pending = Some(now);
                     }
                     (State::Setting, Reply::Accepted(hz)) if Some(hz) == self.view.requested_hz => {
                         self.view.state = State::Accepted;
+                        self.view.ticket = Some(Uuid::new_v4());
                         self.view.confirmed_hz = Some(hz);
                     }
                     (_, Reply::Rejected) => self.invalidate(State::Rejected),
@@ -197,45 +184,40 @@ impl Rate {
         self.view.clone()
     }
 
-    pub fn pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub fn disarm(&mut self) {
-        self.queried = None;
-        self.view.ticket = None;
-    }
-
-    pub fn prepare(&mut self, request: Request, now: Instant) -> Result<String, Fault> {
+    // A single explicit Send performs the query and exactly one conditional write.
+    pub fn prepare(&mut self, request: Request, now: Instant) -> Result<&'static str, Fault> {
         self.expire(now);
-        let (Request::Query { side, isolated } | Request::Set { side, isolated, .. }) = request;
-        if !isolated
-            || self.locked()
-            || self.view.target != Some(side)
+        if self.view.target != Some(request.side)
+            || self.view.ticket != Some(request.ticket)
+            || !(1..=100).contains(&request.hz)
+            || !matches!(self.view.state, State::Available | State::Accepted)
             || self.consecutive < 2
             || self.pending.is_some()
         {
             return Err(Fault::RateGuard);
         }
-        let command = match request {
-            Request::Query { .. } => {
-                self.view.state = State::Querying;
-                "RATE?\r\n".to_owned()
-            }
-            Request::Set { hz, ticket, .. } => {
-                if !(1..=100).contains(&hz) || self.view.ticket != Some(ticket) {
-                    return Err(Fault::RateGuard);
-                }
-                self.view.state = State::Setting;
-                self.view.requested_hz = Some(hz);
-                format!("RATE={hz}\r\n")
-            }
-        };
-        self.pending = Some(now);
-        self.queried = None;
-        self.view.ticket = None;
+        self.view.state = State::Querying;
+        self.view.requested_hz = Some(request.hz);
         self.view.confirmed_hz = None;
-        Ok(command)
+        self.view.ticket = None;
+        self.pending = Some(now);
+        Ok("RATE?\r\n")
+    }
+
+    pub fn after_read(&mut self, now: Instant, allowed: bool) -> Option<String> {
+        self.expire(now);
+        if self.view.state != State::Confirmed {
+            return None;
+        }
+        if !allowed {
+            self.invalidate(State::Mismatch);
+            return None;
+        }
+        let hz = self.view.requested_hz?;
+        self.view.state = State::Setting;
+        self.view.confirmed_hz = None;
+        self.pending = Some(now);
+        Some(format!("RATE={hz}\r\n"))
     }
 }
 
@@ -244,125 +226,113 @@ mod tests {
     use super::*;
     use crate::serial::protocol::{Receiver, WireLabel};
     use std::time::UNIX_EPOCH;
-    const ASK: Request = Request::Query {
-        side: Side::L,
-        isolated: true,
-    };
-    fn command(ticket: Uuid, hz: u8) -> Request {
-        Request::Set {
-            side: Side::L,
-            isolated: true,
-            hz,
-            ticket,
-        }
-    }
+
     fn valid(rate: &mut Rate, label: WireLabel, now: Instant) {
         let line = format!(
             "{label:?},0.000000,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,7.000000,8.000000,9.000000,10.000000,11.000000,3.81\r\n"
         );
         Receiver::default().receive(line.as_bytes(), now, UNIX_EPOCH, |p| rate.observe(p, now));
     }
-    fn single(now: Instant) -> Rate {
+    fn ready(now: Instant) -> (Rate, Request) {
         let mut rate = Rate::new(crate::serial::tests::config());
         valid(&mut rate, WireLabel::R, now);
+        assert!(rate.snapshot(now).ticket.is_none());
         valid(&mut rate, WireLabel::R, now);
-        assert_eq!(rate.view.target, Some(Side::L));
-        rate
-    }
-    fn queried(now: Instant) -> (Rate, Uuid) {
-        let mut rate = single(now);
-        assert_eq!(rate.prepare(ASK, now).unwrap().as_bytes(), b"RATE?\r\n");
-        rate.observe(Packet::Control(Reply::Rate(100)), now);
         let ticket = rate.snapshot(now).ticket.unwrap();
-        (rate, ticket)
+        (
+            rate,
+            Request {
+                side: Side::L,
+                hz: 50,
+                ticket,
+            },
+        )
     }
 
     #[test]
-    fn target_and_physical_isolation_are_mandatory() {
+    fn one_input_performs_guarded_query_then_write() {
         let now = Instant::now();
-        let mut config = crate::serial::tests::config();
-        let mut rx = Rate::new(config);
-        assert_eq!(rx.prepare(ASK, now), Err(Fault::RateGuard));
-        valid(&mut rx, WireLabel::R, now);
-        assert!(rx.prepare(ASK, now).is_err());
-        valid(&mut rx, WireLabel::R, now);
-        assert!(
-            rx.prepare(
-                Request::Query {
-                    side: Side::L,
-                    isolated: false
-                },
-                now
-            )
-            .is_err()
-        );
-        assert!(
-            rx.prepare(
-                Request::Query {
-                    side: Side::R,
-                    isolated: true
-                },
-                now
-            )
-            .is_err()
-        );
-        assert!(rx.prepare(command(Uuid::new_v4(), 50), now).is_err());
-        config.baud_rate = 9600;
-        let mut wrong = Rate::new(config);
-        for _ in 0..3 {
-            valid(&mut wrong, WireLabel::R, now);
-        }
-        assert!(wrong.prepare(ASK, now).is_err());
-    }
-
-    #[test]
-    fn one_shot_ticket_range_and_reply_validation() {
         for hz in [1, 50, 100] {
-            let now = Instant::now();
-            let (mut rx, ticket) = queried(now);
-            for bad in [0, 101, 255] {
-                assert!(rx.prepare(command(ticket, bad), now).is_err());
+            let (mut rate, mut request) = ready(now);
+            request.hz = hz;
+            for invalid in [0, 101, 255] {
+                assert!(
+                    rate.prepare(
+                        Request {
+                            hz: invalid,
+                            ..request
+                        },
+                        now
+                    )
+                    .is_err()
+                );
             }
-            assert!(rx.prepare(command(Uuid::new_v4(), hz), now).is_err());
-            assert_eq!(
-                rx.prepare(command(ticket, hz), now).unwrap(),
-                format!("RATE={hz}\r\n")
+            assert!(
+                rate.prepare(
+                    Request {
+                        side: Side::R,
+                        ..request
+                    },
+                    now
+                )
+                .is_err()
             );
-            assert!(rx.prepare(ASK, now).is_err());
-            rx.observe(Packet::Control(Reply::Accepted(hz)), now);
-            assert_eq!(rx.view.state, State::Accepted);
-            assert_eq!(rx.view.confirmed_hz, Some(hz));
-            assert!(rx.prepare(command(ticket, hz), now).is_err());
+            assert!(
+                rate.prepare(
+                    Request {
+                        ticket: Uuid::new_v4(),
+                        ..request
+                    },
+                    now
+                )
+                .is_err()
+            );
+            assert_eq!(rate.prepare(request, now), Ok("RATE?\r\n"));
+            assert!(rate.prepare(request, now).is_err());
+            assert!(rate.after_read(now, true).is_none());
+            rate.observe(Packet::Control(Reply::Rate(100)), now);
+            assert_eq!(rate.after_read(now, true), Some(format!("RATE={hz}\r\n")));
+            assert!(rate.after_read(now, true).is_none());
+            assert_eq!(rate.snapshot(now).rate_for(Side::L), None);
+            rate.observe(Packet::Control(Reply::Accepted(hz)), now);
+            assert_eq!(rate.snapshot(now).rate_for(Side::L), Some(hz));
+            assert!(rate.prepare(request, now).is_err());
         }
     }
 
     #[test]
-    fn no_late_or_ambiguous_reply_can_confirm_a_change() {
-        let t = Instant::now();
-        let (mut rate, ticket) = queried(t);
-        valid(&mut rate, WireLabel::L, t);
-        valid(&mut rate, WireLabel::R, t);
+    fn mixed_sides_stale_or_mismatched_replies_never_arm_another_write() {
+        let now = Instant::now();
+        let (mut rate, request) = ready(now);
+        rate.prepare(request, now).unwrap();
+        rate.observe(Packet::Control(Reply::Rate(80)), now);
+        valid(&mut rate, WireLabel::L, now);
+        assert!(rate.after_read(now, true).is_none());
         assert_eq!(rate.view.state, State::Conflict);
-        assert!(rate.prepare(command(ticket, 50), t).is_err());
-        let (mut rate, ticket) = queried(t);
-        rate.prepare(command(ticket, 50), t).unwrap();
-        rate.observe(Packet::Control(Reply::Accepted(51)), t);
+        let (mut rate, request) = ready(now);
+        rate.prepare(request, now).unwrap();
+        rate.observe(Packet::Control(Reply::Rate(80)), now);
+        assert!(rate.after_read(now, false).is_none());
+        let (mut rate, request) = ready(now);
+        rate.prepare(request, now).unwrap();
+        rate.observe(Packet::Control(Reply::Rate(100)), now + REPLY_LIMIT);
+        assert!(rate.after_read(now + REPLY_LIMIT, true).is_none());
+        assert_eq!(rate.view.state, State::Timeout);
+        let (mut rate, request) = ready(now);
+        rate.prepare(request, now).unwrap();
+        rate.observe(Packet::Control(Reply::Rate(100)), now);
+        rate.after_read(now, true).unwrap();
+        rate.observe(Packet::Control(Reply::Accepted(51)), now);
         assert_eq!(rate.view.state, State::Mismatch);
         assert!(rate.view.confirmed_hz.is_none());
-        let mut rate = single(t);
-        rate.prepare(ASK, t).unwrap();
-        rate.observe(Packet::Control(Reply::Rate(100)), t + REPLY_LIMIT);
-        assert_eq!(rate.view.state, State::Timeout);
-        assert!(rate.view.ticket.is_none());
-        let (mut rate, ticket) = queried(t);
-        for i in 1..=31 {
-            valid(&mut rate, WireLabel::R, t + Duration::from_secs(i));
-        }
-        assert!(rate.prepare(command(ticket, 50), t + ARM_LIMIT).is_err());
-        let (mut rate, ticket) = queried(t);
-        rate.prepare(command(ticket, 50), t).unwrap();
-        rate.observe(Packet::Control(Reply::Rejected), t);
-        assert_eq!(rate.view.state, State::Rejected);
-        assert!(rate.view.confirmed_hz.is_none());
+        let (mut rate, request) = ready(now);
+        assert!(rate.prepare(request, now + RECENT).is_err());
+        let mut config = crate::serial::tests::config();
+        config.baud_rate = 9600;
+        let mut wrong = Rate::new(config);
+        valid(&mut wrong, WireLabel::R, now);
+        valid(&mut wrong, WireLabel::R, now);
+        assert_eq!(wrong.snapshot(now).state, State::WrongConfig);
+        assert!(wrong.prepare(request, now).is_err());
     }
 }

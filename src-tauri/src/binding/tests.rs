@@ -1,9 +1,6 @@
 use super::*;
-use crate::{
-    preview::SILENCE,
-    serial::protocol::{Receiver, WireLabel},
-};
-use serde_json::{Value, json};
+use crate::{preview::SILENCE, serial::protocol::Receiver};
+use serde_json::json;
 
 fn serial() -> Source {
     Source::Serial {
@@ -20,43 +17,46 @@ fn ble(id: Uuid) -> Source {
 }
 
 #[test]
-fn verification_commands_only_accept_a_foot_ticket_and_user_action() {
-    let mut request = json!({
-        "side":"R", "ticket":Uuid::new_v4(), "action":{"type":"point","channel":6}
-    });
-    let parsed: Request = serde_json::from_value(request.clone()).unwrap();
-    assert_eq!(parsed.side, Side::R);
-    assert!(matches!(parsed.action, Action::Point { channel: 6 }));
-    for field in ["source", "path", "wireLabel", "verified", "dropV", "order"] {
-        let mut bad = request.clone();
-        bad[field] = true.into();
-        assert!(serde_json::from_value::<Request>(bad).is_err());
+fn only_calibration_and_layout_commands_are_accepted() {
+    let ticket = Uuid::new_v4();
+    let request =
+        json!({"side":"R","ticket":ticket,"action":{"type":"calibrate","kind":"pressure"}});
+    assert!(serde_json::from_value::<Request>(request.clone()).is_ok());
+    for key in ["source", "path", "wireLabel", "verified", "dropV", "order"] {
+        let mut payload = request.clone();
+        payload[key] = true.into();
+        assert!(serde_json::from_value::<Request>(payload).is_err());
     }
-    request["action"]["force"] = true.into();
-    assert!(serde_json::from_value::<Request>(request).is_err());
+    for action in [
+        json!({"type":"begin"}),
+        json!({"type":"point","channel":6}),
+        json!({"type":"confirm"}),
+        json!({"type":"reset"}),
+        json!({"type":"calibrate","kind":"pressure","baselineV":[3,3,3,3,3,3]}),
+    ] {
+        let mut payload = request.clone();
+        payload["action"] = action;
+        assert!(serde_json::from_value::<Request>(payload).is_err());
+    }
 }
-
-#[tokio::test]
-async fn calibration_cannot_supply_a_baseline_or_bypass_the_physical_check() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = Bindings::new(root.path().into(), Uuid::new_v4());
-    let mut rx = Receiver::default();
-    let stamp = Arrival::now();
-    rx.receive(
-        b"L,0.000000,0.000000,1.000000,0.000000,0.000000,0.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,4.49\r\n",
-        stamp.at,
-        stamp.wall,
-        |_| {},
+#[test]
+fn no_source_no_binding_and_no_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Bindings::new(dir.path().into(), Uuid::new_v4());
+    let mut rx = Receiver::live(&registry, serial());
+    let time = Arrival::now();
+    let request = request(
+        &mut rx,
+        Side::R,
+        Action::Calibrate {
+            kind: calibration::Kind::Pressure,
+        },
+        time,
     );
-    let mut body = json!({
-        "side":"R", "ticket":rx.snapshot(stamp.at).sides[1].check.ticket,
-        "action":{"type":"calibrate","kind":"pressure"}
-    });
-    let req: Request = serde_json::from_value(body.clone()).unwrap();
-    assert!(rx.verify(&registry, serial(), req, stamp).await.is_err());
-    body["action"]["baselineV"] = json!([3, 3, 3, 3, 3, 3]);
-    assert!(serde_json::from_value::<Request>(body).is_err());
-    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    rx.receive(b"bad\r\nL,1,2\r\n", time.at, time.wall, |_| {});
+    assert!(rx.configure(request, time).is_err());
+    assert!(registry.slots.lock().unwrap()[1].is_none());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -89,12 +89,10 @@ fn request(rx: &mut Receiver, side: Side, action: Action, at: Arrival) -> Reques
 async fn calibration_uses_live_frames_and_expires_with_the_binding_on_both_transports() {
     use calibration::{Kind, Status};
     use std::time::Duration;
-    for (mut rx, source) in [
-        (Receiver::default(), serial()),
-        (Receiver::ble(), ble(Uuid::new_v4())),
-    ] {
+    for source in [serial(), ble(Uuid::new_v4())] {
         let dir = tempfile::tempdir().unwrap();
         let registry = Bindings::new(dir.path().into(), Uuid::new_v4());
+        let mut rx = Receiver::live(&registry, source);
         let mut t = Arrival::now();
         let feed = |rx: &mut Receiver, t: Arrival, v: u8| {
             let line = format!(
@@ -103,22 +101,14 @@ async fn calibration_uses_live_frames_and_expires_with_the_binding_on_both_trans
             rx.receive(line.as_bytes(), t.at, t.wall, |_| {});
         };
         feed(&mut rx, t, 3);
-        let start = request(&mut rx, Side::R, Action::Begin, t);
-        rx.verify(&registry, source, start, t).await.unwrap();
-        for channel in (1..=6).rev() {
-            feed(&mut rx, t, 1);
-            let point = request(&mut rx, Side::R, Action::Point { channel }, t);
-            rx.verify(&registry, source, point, t).await.unwrap();
-        }
-        let save = request(&mut rx, Side::R, Action::Confirm, t);
-        rx.verify(&registry, source, save, t).await.unwrap();
-        feed(&mut rx, t, 3);
+        assert!(rx.snapshot(t.at).sides[1].check.receipt.is_some());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         let action = || Action::Calibrate { kind: Kind::Imu };
-        let wrong = request(&mut rx, Side::R, action(), t);
-        assert!(rx.verify(&registry, serial(), wrong, t).await.is_err());
+        let wrong = request(&mut rx, Side::L, action(), t);
+        assert!(rx.configure(wrong, t).is_err());
         // At two seconds the first row is still, but the same read includes motion.
         let moving = request(&mut rx, Side::R, action(), t);
-        rx.verify(&registry, source, moving, t).await.unwrap();
+        rx.configure(moving, t).unwrap();
         for _ in 0..20 {
             t.at += Duration::from_millis(100);
             t.wall += Duration::from_millis(100);
@@ -141,7 +131,7 @@ async fn calibration_uses_live_frames_and_expires_with_the_binding_on_both_trans
         assert!(matches!(state.sides[0].check.calibration.imu, Status::Idle));
         feed(&mut rx, t, 3);
         let calibrate = request(&mut rx, Side::R, action(), t);
-        rx.verify(&registry, source, calibrate, t).await.unwrap();
+        rx.configure(calibrate, t).unwrap();
         let original = rx.snapshot(t.at).sides[1].latest;
         for _ in 0..21 {
             t.at += Duration::from_millis(100);
@@ -166,12 +156,12 @@ async fn calibration_uses_live_frames_and_expires_with_the_binding_on_both_trans
         ));
         assert!(matches!(state.sides[0].check.calibration.imu, Status::Idle));
         let expired = rx.snapshot(t.at + SILENCE);
-        assert!(!expired.sides[1].check.verified);
+        assert!(expired.sides[1].check.receipt.is_none());
         assert!(matches!(
             expired.sides[1].check.calibration.imu,
             Status::Failed { .. }
         ));
-        rx.reset_checks();
+        rx = Receiver::live(&registry, source);
         assert!(matches!(
             rx.snapshot(t.at + SILENCE).sides[1].check.calibration.imu,
             Status::Idle
@@ -179,167 +169,54 @@ async fn calibration_uses_live_frames_and_expires_with_the_binding_on_both_trans
     }
 }
 
-#[tokio::test]
-async fn right_first_independent_pressure_checks_require_live_frames_and_all_six_points() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = Bindings::new(root.path().into(), Uuid::new_v4());
-    let source = serial();
-    let mut rx = Receiver::default();
-    let mut stamp = Arrival::now();
-    let feed = |rx: &mut Receiver, tag: &str, point: usize, stamp: Arrival| {
-        let mut volts = ["3.270000"; 6];
-        if point != 0 {
-            volts[point - 1] = "0.000000";
-        }
-        let line = format!(
-            "{tag},1.000000,-2.000000,3.000000,4.000000,-5.000000,6.000000,{},4.49\r\n",
-            volts.join(",")
-        );
-        rx.receive(line.as_bytes(), stamp.at, stamp.wall, |_| {});
-    };
-    feed(&mut rx, "R", 0, stamp);
-    for (side, tag) in [(Side::R, "L"), (Side::L, "R")] {
-        feed(&mut rx, tag, 0, stamp);
-        let begin = request(&mut rx, side, Action::Begin, stamp);
-        let token = begin.ticket;
-        rx.verify(&registry, source, begin, stamp).await.unwrap();
-        let stale = Request {
-            side,
-            ticket: token,
-            action: Action::Reset,
-        };
-        assert!(rx.verify(&registry, source, stale, stamp).await.is_err());
-        for action in [
-            Action::Confirm,
-            Action::Point { channel: 0 },
-            Action::Point { channel: 7 },
-            Action::Point { channel: 6 },
-        ] {
-            let req = request(&mut rx, side, action, stamp);
-            assert!(rx.verify(&registry, source, req, stamp).await.is_err());
-        }
-        for channel in (1..=6).rev() {
-            feed(&mut rx, tag, channel as usize, stamp);
-            let view = rx.snapshot(stamp.at);
-            if side == Side::R && channel == 6 {
-                assert_eq!(view.sides[1].wire_label, WireLabel::L);
-                assert_eq!(
-                    view.sides[1].check.drop_v.unwrap(),
-                    [0., 0., 0., 0., 0., 3.27]
-                );
-                assert_eq!(json!(view.sides[1].latest)["fsrV"][5], 0.);
-                assert_eq!(json!(view.sides[0].latest)["fsrV"][5], 3.27);
-                assert!(view.sides[0].check.drop_v.is_none());
-            }
-            let point = request(&mut rx, side, Action::Point { channel }, stamp);
-            rx.verify(&registry, source, point, stamp).await.unwrap();
-            if channel == 6 {
-                // A zero in a broken line must neither look like a press nor
-                // undo the first point or the other foot's confirmation.
-                let before = rx.snapshot(stamp.at);
-                let zeros = format!("{}4.49", "0.000000,".repeat(12));
-                let row = format!("L,{zeros}");
-                let (head, tail) = row.split_at(9);
-                let burst = format!("{head}R,{zeros}\r\n{tail}\r\n");
-                rx.receive(burst.as_bytes(), stamp.at, stamp.wall, |_| {});
-                let after = rx.snapshot(stamp.at);
-                assert!(after.conflict.is_none());
-                for (old, new) in before.sides.iter().zip(&after.sides) {
-                    assert_eq!(new.latest, old.latest);
-                    assert_eq!(new.check.ticket, old.check.ticket);
-                    assert_eq!(new.check.order, old.check.order);
-                    assert_eq!(new.check.drop_v, old.check.drop_v);
-                    assert_eq!(new.check.receipt, old.check.receipt);
-                }
-            }
-            let duplicate = request(&mut rx, side, Action::Point { channel }, stamp);
-            assert!(
-                rx.verify(&registry, source, duplicate, stamp)
-                    .await
-                    .is_err()
-            );
-        }
-        let confirm = request(&mut rx, side, Action::Confirm, stamp);
-        rx.verify(&registry, source, confirm, stamp).await.unwrap();
-        let summary = rx.snapshot(stamp.at);
-        assert_eq!(summary.dual_ready, side == Side::L);
-        let checked = &summary.sides[side.index()].check;
-        assert!(checked.verified);
-        let id = checked.receipt.unwrap();
-        let text = std::fs::read_to_string(root.path().join(format!("T06-{id}.json"))).unwrap();
-        let receipt: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(receipt["source"], json!(source));
-        assert_eq!(receipt["side"], json!(side));
-        assert_eq!(receipt["wireLabel"], tag);
-        assert_eq!(receipt["confirmedChannels"], json!([6, 5, 4, 3, 2, 1]));
-        assert!(!text.contains("3.27") && !text.contains("address") && !text.contains("COM"));
-    }
-    let stale = request(&mut rx, Side::R, Action::Begin, stamp);
-    stamp.at += SILENCE - std::time::Duration::from_millis(10);
-    feed(&mut rx, "R", 0, stamp);
-    stamp.at += std::time::Duration::from_millis(10);
-    let loss = rx.snapshot(stamp.at);
-    assert!(!loss.dual_ready && !loss.sides[1].check.verified);
-    assert!(loss.sides[0].check.verified && loss.sides[1].interrupted);
-    feed(&mut rx, "L", 0, stamp);
-    assert!(rx.verify(&registry, source, stale, stamp).await.is_err());
-    assert!(!rx.snapshot(stamp.at).sides[1].check.verified);
-    drop(rx);
-    assert!(registry.claim(Side::R, ble(Uuid::new_v4())).is_ok());
-}
-
-#[tokio::test]
-async fn failed_receipt_write_cannot_approve_or_reserve_a_source() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let registry = Bindings::new(file.path().into(), Uuid::new_v4());
-    let mut check = Check::default();
-    let source = serial();
-    let stamp = Arrival::now();
-    let begin = Request {
-        side: Side::R,
-        ticket: check.ticket,
-        action: Action::Begin,
-    };
-    check
-        .apply(&registry, source, begin, [3.; 6], stamp)
-        .await
-        .unwrap();
-    for channel in 1..=6 {
-        if channel > 1 {
-            let repeated = Request {
-                side: Side::R,
-                ticket: check.ticket,
-                action: Action::Point { channel },
-            };
-            assert!(
-                check
-                    .apply(&registry, source, repeated, [1.; 6], stamp)
-                    .await
-                    .is_err()
-            );
-        }
-        check.observe([1.; 6]);
-        let point = Request {
-            side: Side::R,
-            ticket: check.ticket,
-            action: Action::Point { channel },
-        };
-        check
-            .apply(&registry, source, point, [1.; 6], stamp)
-            .await
-            .unwrap();
-    }
-    let confirm = Request {
-        side: Side::R,
-        ticket: check.ticket,
-        action: Action::Confirm,
-    };
-    assert_eq!(
-        check
-            .apply(&registry, source, confirm, [1.; 6], stamp)
-            .await,
-        Err(STORAGE)
+#[test]
+fn automatic_mapping_requires_a_valid_frame_and_does_not_certify_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Bindings::new(dir.path().join("diagnostics"), Uuid::new_v4());
+    let mut rx = Receiver::live(&registry, serial());
+    let time = Arrival::now();
+    let right=b"L,0.000000,0.000000,1.000000,0.000000,0.000000,0.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,4.50\r\n";
+    let mut left = right.to_vec();
+    left[0] = b'R';
+    rx.receive(&right[..20], time.at, time.wall, |_| {});
+    assert!(
+        rx.snapshot(time.at)
+            .sides
+            .iter()
+            .all(|f| f.check.receipt.is_none())
     );
-    assert!(!check.view().verified);
-    assert!(registry.claim(Side::R, source).is_ok());
+    rx.receive(&right[20..], time.at, time.wall, |_| {});
+    let first = rx.snapshot(time.at);
+    let id = first.sides[1].check.receipt.unwrap();
+    assert!(first.sides[0].check.receipt.is_none());
+    assert_eq!(first.sides[1].check.layout, Some(Layout::Drawing273));
+    assert!(!first.dual_ready);
+    let ticket = first.sides[1].check.ticket;
+    rx.receive(&left, time.at, time.wall, |_| {});
+    let pair = rx.snapshot(time.at);
+    assert!(pair.dual_ready);
+    assert_ne!(pair.sides[0].check.receipt, Some(id));
+    assert_eq!(pair.sides[1].check.receipt, Some(id));
+    assert_eq!(pair.sides[1].latest.unwrap().fsr_v[0], 1.0);
+    assert!(registry.slots.lock().unwrap()[1].is_some());
+    assert!(!registry.directory.exists());
+    let later = Arrival {
+        at: time.at + SILENCE,
+        ..time
+    };
+    rx.receive(right, later.at, time.wall, |_| {});
+    let after = rx.snapshot(later.at);
+    assert_ne!(after.sides[1].check.receipt, Some(id));
+    assert!(!after.dual_ready);
+    assert!(after.sides[0].interrupted);
+    let stale = Request {
+        side: Side::R,
+        ticket,
+        action: Action::SetLayout { layout: None },
+    };
+    assert!(rx.configure(stale, later).is_err());
+    rx.receive(&right[2..], later.at, time.wall, |_| {});
+    assert!(rx.snapshot(later.at).conflict.is_some());
+    assert!(registry.slots.lock().unwrap()[1].is_none());
+    assert!(!registry.directory.exists());
 }

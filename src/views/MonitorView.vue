@@ -29,7 +29,7 @@ defineProps<{ snapshot: Snapshot; diagnosing: boolean }>()
         </figure>
       </div>
       <p class="waiting">
-        {{ diagnosing ? '请在设备管理中核对原始字节' : snapshot.connectedSides.length ? '等待有效信号' : '等待连接鞋垫' }}
+        {{ diagnosing ? '等待鞋垫数据' : snapshot.connectedSides.length ? '等待有效信号' : '等待连接鞋垫' }}
       </p>
     </section>
     <div class="signals">
@@ -57,7 +57,7 @@ defineProps<{ snapshot: Snapshot; diagnosing: boolean }>()
       <section aria-labelledby="acquisition-title" class="status">
         <div class="row">
           <h2 id="acquisition-title">采集状态</h2>
-          <span class="hint">{{ diagnosing ? '仅诊断 · 足侧待核验' : '暂无信号' }}</span>
+          <span class="hint">{{ diagnosing ? '等待实时数据' : '暂无信号' }}</span>
         </div>
         <SideStatus :snapshot="snapshot" :diagnosing="diagnosing" />
         <div class="storage inline hint" role="status" aria-label="保存状态">

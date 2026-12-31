@@ -237,15 +237,6 @@ impl Session {
 }
 
 impl Recorder {
-    pub fn can_assign(&self, side: Side) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .session
-            .as_ref()
-            .is_none_or(|s| s.tx.is_some() && s.progress.lost[side.index()])
-    }
-
     pub(super) fn restore(&self, id: Uuid, pin: Pin, device: Device) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let now = Arrival::now();
@@ -285,7 +276,7 @@ impl Recorder {
                     .as_ref()
                     .is_some_and(|other| !device.source.independent(other.source))
         {
-            return Err("设备来源或核验代次不符，请用原设备重新核验。不确定时结束本试次。");
+            return Err("来源或连接代次不符，请接回原设备。");
         }
         let mut draft = s.progress.draft.clone();
         draft.inputs[i] = Some(pin);
@@ -313,7 +304,7 @@ impl Recorder {
         }
         if !s.progress.lost.contains(&true) {
             s.interrupted = None;
-            s.progress.message = Some("来源已重新核验。中断区间保留在时间轴上。");
+            s.progress.message = Some("已恢复，时间轴保留中断区间。");
         }
         self.publish(s);
         Ok(())

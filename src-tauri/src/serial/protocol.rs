@@ -1,8 +1,7 @@
-//! One decoder per input stream. The T04 BLE recordings also use the tagged text format.
+//! A separate tagged-frame decoder for each serial connection or BLE subscription.
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::preview::{SILENCE, is_notice};
 use crate::{binding, diagnostics::Arrival};
@@ -13,7 +12,6 @@ mod tests;
 const MAX_LINE: usize = 512;
 // The longest gap between matching fragments in the dual-foot capture was 124 ms.
 const INTERLEAVE_WINDOW: Duration = Duration::from_millis(250);
-pub const MAX_TEXT: usize = 65536;
 
 // This RF-BM-2642 pair reports the opposite foot. Preserve the tag for raw evidence.
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
@@ -402,7 +400,12 @@ impl Foot {
         }
     }
 
-    fn add(&mut self, frame: Frame<'_>, identifiable: bool) {
+    fn add(
+        &mut self,
+        frame: Frame<'_>,
+        side: Side,
+        live: Option<&(binding::Bindings, binding::Source)>,
+    ) -> Result<(), &'static str> {
         let Arrival { at: time, wall } = frame.time;
         let value = frame.values;
         self.expire(time);
@@ -411,14 +414,15 @@ impl Foot {
                 *changed = Some(time);
             }
         }
-        if identifiable {
-            self.check.frame(frame);
+        if let Some((registry, source)) = live {
+            self.check.frame(registry, *source, side, frame)?;
         }
         self.count += 1;
         self.latest = Some(value);
         self.received = Some((time, wall));
         self.window_start.get_or_insert(time);
         self.window_count += 1;
+        Ok(())
     }
 
     fn reading(&mut self, now: Instant, side: Side, diagnostic_only: bool) -> Reading {
@@ -462,39 +466,6 @@ pub(crate) enum InputKind {
     #[default]
     Serial,
     Ble,
-    Text,
-}
-
-// A raw diagnostic often starts after the first conflict. Keep only the
-// structure of the trigger and the preceding error, never pre-start readings.
-struct RejectedLine {
-    at: Instant,
-    reason: Invalid,
-    shape: String,
-    frames: [u64; 2],
-    recent: [bool; 2],
-}
-
-impl RejectedLine {
-    fn shape(raw: &[u8]) -> String {
-        raw.strip_suffix(b"\r\n")
-            .unwrap_or(raw)
-            .iter()
-            .map(|&b| match b {
-                b'L' | b'R' | b',' | b'.' | b'-' | b'+' => b as char,
-                b'0'..=b'9' => '#',
-                _ => '?',
-            })
-            .collect()
-    }
-
-    fn evidence(&self, origin: Instant) -> Value {
-        json!({
-            "rxNs": self.at.duration_since(origin).as_nanos().to_string(),
-            "reason": self.reason.description(), "shape": self.shape,
-            "framesLR": self.frames.map(|n| n.to_string()), "recentLR": self.recent,
-        })
-    }
 }
 
 #[derive(Default)]
@@ -505,8 +476,7 @@ pub struct Receiver {
     kind: InputKind,
     seen_line: bool,
     conflict: Option<&'static str>,
-    previous_bad: Option<RejectedLine>,
-    first_conflict: Option<RejectedLine>,
+    live: Option<(binding::Bindings, binding::Source)>,
     sides: [Foot; 2],
     invalid: u64,
     last_error: Option<Invalid>,
@@ -515,6 +485,18 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub fn live(registry: &binding::Bindings, source: binding::Source) -> Self {
+        Self {
+            kind: match source {
+                binding::Source::Serial { .. } => InputKind::Serial,
+                binding::Source::Ble { .. } => InputKind::Ble,
+            },
+            live: Some((registry.clone(), source)),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub fn ble() -> Self {
         Self {
             kind: InputKind::Ble,
@@ -526,24 +508,8 @@ impl Receiver {
         self.conflict.is_none()
     }
 
-    pub(super) fn prior_conflict(&self, origin: Instant) -> Option<Value> {
-        let trigger = self.first_conflict.as_ref()?;
-        Some(json!({
-            "trigger": trigger.evidence(origin),
-            "previous": self.previous_bad.as_ref().map(|r| r.evidence(origin)),
-        }))
-    }
-
-    pub fn reset_checks(&mut self) {
-        for foot in &mut self.sides {
-            foot.check = binding::Check::default();
-        }
-    }
-
-    pub async fn verify(
+    pub fn configure(
         &mut self,
-        registry: &binding::Bindings,
-        source: binding::Source,
         request: binding::Request,
         time: Arrival,
     ) -> Result<(), &'static str> {
@@ -552,36 +518,8 @@ impl Receiver {
         }
         let foot = &mut self.sides[request.side.index()];
         foot.expire(time.at.max(Instant::now()));
-        let value = foot
-            .latest
-            .ok_or("当前足侧没有近期有效帧，请核对来源和实物后重试。")?;
-        foot.check
-            .apply(registry, source, request, value.fsr_v, time)
-            .await
-    }
-
-    pub fn has_partial_line(&self) -> bool {
-        !self.decoder.pending().is_empty()
-    }
-
-    pub fn last_input(&self) -> Option<Instant> {
-        self.decoder.last
-    }
-
-    pub fn last_frames(&self) -> [Option<Instant>; 2] {
-        if !self.identifiable() {
-            return [None; 2];
-        }
-        // A connection notice invalidates the previous frames immediately.
-        // Do not silently reinterpret a stopped half of a pair as absent.
-        if self
-            .sides
-            .iter()
-            .any(|f| f.received.is_some() && f.latest.is_none())
-        {
-            return [None; 2];
-        }
-        self.sides.each_ref().map(|f| f.received.map(|(at, _)| at))
+        let value = foot.latest.ok_or("当前足侧没有有效数据。")?;
+        foot.check.configure(request, value.fsr_v, time)
     }
 
     pub fn receive(
@@ -591,18 +529,6 @@ impl Receiver {
         wall: SystemTime,
         mut on_line: impl FnMut(Packet),
     ) {
-        self.receive_indexed(bytes, now, wall, |packet, _| on_line(packet));
-    }
-
-    // For valid rows, end is the exclusive offset of the terminator in this
-    // read. Earlier bytes can belong to any number of previous reads.
-    pub fn receive_indexed(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        wall: SystemTime,
-        mut on_line: impl FnMut(Packet, usize),
-    ) {
         if self.decoder.last.is_some_and(|last| now < last) {
             self.invalid += 1;
             self.last_error = Some(Invalid::Late);
@@ -611,7 +537,7 @@ impl Receiver {
             self.partial_start = None;
             self.decoder.discarding = false;
             self.sides.iter_mut().for_each(Foot::interrupt);
-            on_line(Packet::Bad(Invalid::Late), 0);
+            on_line(Packet::Bad(Invalid::Late));
             return;
         }
         let prior = self.partial_start.take().unwrap_or(now);
@@ -623,7 +549,7 @@ impl Receiver {
             // Opening a port or subscribing may start partway through a row.
             // Only the first segment lacks a preceding delimiter. Keep the
             // original error for diagnostics and never infer the missing side.
-            let leading = !self.seen_line && self.kind != InputKind::Text;
+            let leading = !self.seen_line;
             self.seen_line = true;
             match packet {
                 Packet::Frame(label, value) => {
@@ -644,14 +570,15 @@ impl Receiver {
                             values: value,
                             raw,
                         };
-                        self.sides[index].add(frame, self.conflict.is_none());
+                        let live = self.live.as_ref().filter(|_| self.conflict.is_none());
+                        if let Err(error) = self.sides[index].add(frame, label.foot(), live) {
+                            self.conflict = Some(error);
+                        }
                     }
                 }
                 Packet::Notice => {
                     self.notices += 1;
-                    if self.kind != InputKind::Text {
-                        self.sides.iter_mut().for_each(Foot::interrupt);
-                    }
+                    self.sides.iter_mut().for_each(Foot::interrupt);
                 }
                 Packet::Control(_) => self.replies += 1,
                 Packet::Bad(reason) => {
@@ -666,37 +593,22 @@ impl Receiver {
                         | Invalid::Fields | Invalid::Text | Invalid::Terminator | Invalid::Empty)
                     {
                         self.last_error = Some(Invalid::Leading);
-                    } else if self.kind != InputKind::Text
-                        && self.conflict.is_none()
+                    } else if self.conflict.is_none()
                         && matches!(reason, Invalid::Side | Invalid::MissingSide | Invalid::Legacy)
                     {
                         self.conflict = Some(if self.kind == InputKind::Ble {
                             "通知中存在无足侧或标签不明的报文。请检查原始通知，核对特征后重新订阅。"
                         } else if reason == Invalid::Legacy {
-                            "收到无足侧的 12 字段行。请断开并重连原串口，再分脚核验。"
+                            "收到无足侧的 12 字段行。请重连原串口。"
                         } else if reason == Invalid::Side {
-                            "收到未知足侧标签。请断开并重连原串口，再分脚核验。"
+                            "收到未知足侧标签。请重连原串口。"
                         } else {
-                            "收到缺少足侧的报文。请断开并重连原串口，再分脚核验。"
+                            "收到缺少足侧的报文。请重连原串口。"
                         });
                     } else if self.kind == InputKind::Serial && self.conflict.is_none()
                         && reason == Invalid::Fields && recent == [true, true]
                     {
                         self.split = SplitRow::start(raw, now);
-                    }
-                    if self.kind == InputKind::Serial && self.first_conflict.is_none() {
-                        let line = RejectedLine {
-                            at: now,
-                            reason: self.last_error.unwrap_or(reason),
-                            shape: RejectedLine::shape(raw),
-                            frames: self.sides.each_ref().map(|f| f.count),
-                            recent,
-                        };
-                        if self.conflict.is_some() {
-                            self.first_conflict = Some(line);
-                        } else {
-                            self.previous_bad = Some(line);
-                        }
                     }
                 }
             }
@@ -705,7 +617,7 @@ impl Receiver {
             if was_identifiable && self.conflict.is_some() {
                 self.sides.iter_mut().for_each(Foot::interrupt);
             }
-            on_line(packet, end);
+            on_line(packet);
         });
         for foot in &mut self.sides {
             foot.check.finish_batch(Arrival { at: now, wall });
@@ -725,7 +637,9 @@ impl Receiver {
         Summary {
             dual_ready: self.kind == InputKind::Serial
                 && self.identifiable()
-                && sides.iter().all(|s| s.check.verified && s.latest.is_some()),
+                && sides
+                    .iter()
+                    .all(|s| s.check.receipt.is_some() && s.latest.is_some()),
             sides,
             conflict: self.conflict,
             invalid: self.invalid.to_string(),
@@ -745,25 +659,4 @@ impl Receiver {
             replies: self.replies.to_string(),
         }
     }
-}
-
-/// A paste is editor text, not a serial byte capture. It has no observed clocks.
-pub fn inspect(text: &str) -> Option<Summary> {
-    if text.len() > MAX_TEXT || text.trim().is_empty() {
-        return None;
-    }
-    let mut rx = Receiver {
-        kind: InputKind::Text,
-        ..Receiver::default()
-    };
-    let now = Instant::now();
-    for line in text.lines() {
-        rx.receive(line.as_bytes(), now, UNIX_EPOCH, |_| {});
-        rx.receive(b"\r\n", now, UNIX_EPOCH, |_| {});
-    }
-    let mut summary = rx.snapshot(now);
-    for reading in &mut summary.sides {
-        reading.last_rx_ms = None;
-    }
-    Some(summary)
 }

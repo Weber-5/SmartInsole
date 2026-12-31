@@ -35,9 +35,7 @@ const foot = z.object({
   diagnostic: measurements.optional(),
   unchanged: z.array(z.int().min(1).max(6)).max(6),
   check: z.object({
-    ticket: z.uuid(), order: z.array(z.int().min(1).max(6)).max(6),
-    dropV: z.array(z.number().nonnegative()).length(6).nullable(),
-    verified: z.boolean(), receipt: z.uuid().nullable(), calibration, layout,
+    ticket: z.uuid(), receipt: z.uuid().nullable(), calibration, layout,
   }),
 })
 export const summary = z.object({
@@ -45,37 +43,29 @@ export const summary = z.object({
   notices: counter, replies: counter, conflict: z.string().nullable(), dualReady: z.boolean(),
 })
 
-export type VerifyAction =
-  | { type: 'begin' | 'confirm' | 'reset' | 'invalidateCalibration' }
-  | { type: 'point'; channel: number }
+export type FootAction =
+  | { type: 'invalidateCalibration' }
   | { type: 'setLayout'; layout: z.infer<typeof layout> }
   | { type: 'calibrate'; kind: 'pressure' | 'imu' }
-export type VerifyRequest = { side: 'L' | 'R'; ticket: string; action: VerifyAction }
+export type FootRequest = { side: 'L' | 'R'; ticket: string; action: FootAction }
 export type Foot = ReturnType<typeof footStatus>
-
-export function sourceConflict(link: Link) {
-  if (link.readings?.conflict) return link.readings.conflict
-  if (link.side && link.readings) {
-    const opposite = link.readings.sides[link.side === 'left' ? 1 : 0]
-    if (opposite.count !== '0') return '报文 ' + opposite.wireLabel + ' 与所选足侧不符，请按实物重新选择。'
-  }
-}
 
 export function footStatus(side: typeof sides[number], serial?: SerialStatus | null, links?: Link[]) {
   const port = serial?.phase === 'connected' ? serial : undefined
-  const link = links?.find((l) => l.phase === 'subscribed' && l.subscription && l.side === side.id)
+  const index = side.id === 'left' ? 0 : 1
+  const subscribed = links?.filter((l) => l.phase === 'subscribed' && l.subscription)
+  const link = subscribed?.find((l) => l.readings?.sides[index].check.receipt)
+    ?? subscribed?.find((l) => l.readings?.sides[index].lastRxMs)
   const data = port?.readings ?? link?.readings
-  const conflict = link ? sourceConflict(link) : port?.readings?.conflict
-  const reading = conflict ? undefined : data?.sides[side.id === 'left' ? 0 : 1]
+  const conflict = data?.conflict
+  const reading = conflict ? undefined : data?.sides[index]
   const check = reading?.check
   const status = conflict ? '来源冲突'
-    : !port && !link ? links?.some((l) => l.phase === 'subscribed') ? '未选来源' : '未连接'
+    : !port && !link ? subscribed?.length ? '等待数据' : '未连接'
     : reading?.interrupted ? '数据中断'
-    : !reading?.latest ? '已连接，等待数据'
-    : check?.verified ? '已核验' : check?.dropV ? '核验中' : '待核验'
+    : check?.receipt && reading?.latest ? '已连接' : '等待有效数据'
   return {
     side, status, conflict, reading, check, link, epoch: port?.epoch ?? link?.epoch,
     source: port?.port.name ?? (link ? '蓝牙 ' + link.device.id.slice(0, 8) : undefined),
-    sampling: !!(port?.sample.recording || port?.sample.saving || link?.recording || link?.saving),
   }
 }

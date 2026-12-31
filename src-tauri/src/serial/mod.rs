@@ -1,4 +1,3 @@
-mod capture;
 mod ports;
 pub(crate) mod protocol;
 mod rate;
@@ -42,13 +41,6 @@ enum Fault {
     Stale,
     RateGuard,
     RateWrite,
-    Recording,
-    NoSource,
-    BadMarker,
-    Metadata,
-    Storage,
-    Verify,
-    Overflow,
     Pending,
     Binding(&'static str),
 }
@@ -57,40 +49,9 @@ impl Fault {
     fn error(self, request_id: Uuid) -> CommandError {
         let (code, message) = match self {
             Self::Binding(message) => ("SERIAL_BINDING", message),
-            Self::Recording => ("SERIAL_RECORDING", "正在留样或校验文件，请先停止并保存。"),
-            Self::NoSource => (
-                "SERIAL_SOURCE",
-                "无法确认来源。请核对所选足侧、供电和最近有效行，等待调频操作结束。",
-            ),
-            Self::BadMarker => (
-                "SERIAL_MARKER",
-                "标记已变化或这一段缺少有效行。请核对足侧、数据与当前动作。",
-            ),
-            Self::Metadata => (
-                "SERIAL_METADATA",
-                "版本只填简短型号或版本号，最长 32 字。请勿填写地址、路径或个人资料。",
-            ),
-            Self::Storage => (
-                "SERIAL_STORAGE",
-                "留样未能写入，请检查磁盘空间和目录权限。请保留已有文件。",
-            ),
-            Self::Verify => (
-                "SERIAL_VERIFY",
-                "留样回读校验失败，请保留本地文件并检查磁盘。",
-            ),
-            Self::Overflow => (
-                "SERIAL_OVERFLOW",
-                "留样队列已满或读取块不连续，已停止留样。请检查系统负载和磁盘。",
-            ),
             Self::Pending => ("SERIAL_PENDING", "串口正在处理上一项操作，请稍后核对状态。"),
-            Self::RateGuard => (
-                "RATE_GUARD",
-                "无法确认单脚来源或查询已过期。请确认只有目标鞋垫供电，重连主机并重新查询。",
-            ),
-            Self::RateWrite => (
-                "RATE_WRITE",
-                "串口命令写入失败，设备状态未知。已停止本次连接，请重连后先查询。",
-            ),
+            Self::RateGuard => ("RATE_GUARD", "仅可为单一有效来源设置 1–100 Hz。"),
+            Self::RateWrite => ("RATE_WRITE", "采样率发送失败，请重连串口。"),
             Self::Enumerate => (
                 "SERIAL_ENUMERATION",
                 "无法读取串口列表。请检查设备管理器中的驱动后刷新。",
@@ -103,14 +64,8 @@ impl Fault {
                 "SERIAL_MISSING",
                 "端口已消失或设备信息变化。请重新插入接收器，刷新后重新选择。",
             ),
-            Self::Config => (
-                "SERIAL_CONFIG",
-                "串口参数无效或驱动拒绝配置。请恢复 4.0 预设或核对驱动支持的参数。",
-            ),
-            Self::Open => (
-                "SERIAL_OPEN",
-                "端口打开或配置失败。请核对驱动、波特率和占用情况，恢复 4.0 预设后重试。",
-            ),
+            Self::Config => ("SERIAL_CONFIG", "串口参数无效或驱动拒绝配置。"),
+            Self::Open => ("SERIAL_OPEN", "无法打开串口，请检查驱动、参数和端口占用。"),
             Self::ReadBack => (
                 "SERIAL_READBACK",
                 "无法读回实际串口参数，已释放端口。请检查驱动后重试。",
@@ -159,7 +114,6 @@ pub struct Status {
     preview: Option<Preview>,
     readings: Option<protocol::Summary>,
     rate: Option<rate::View>,
-    sample: capture::View,
     error: Option<CommandError>,
 }
 
@@ -177,7 +131,7 @@ pub enum Action {
         epoch: Uuid,
         visible: bool,
     },
-    Verify {
+    Configure {
         epoch: Uuid,
         request: binding::Request,
     },
@@ -185,16 +139,11 @@ pub enum Action {
         epoch: Uuid,
         request: rate::Request,
     },
-    Sample {
-        epoch: Uuid,
-        request: capture::Request,
-    },
 }
 
 enum Request {
-    Verify(binding::Request),
+    Configure(binding::Request),
     Rate(rate::Request),
-    Sample(capture::Request),
 }
 
 struct Operation {
@@ -208,7 +157,6 @@ struct Control {
     stop: Option<oneshot::Sender<()>>,
     visibility: watch::Sender<bool>,
     operations: mpsc::Sender<Operation>,
-    sampling: bool,
 }
 
 struct Worker {
@@ -217,9 +165,6 @@ struct Worker {
     visibility: watch::Receiver<bool>,
     operations: mpsc::Receiver<Operation>,
     rate: rate::Rate,
-    previous_epoch: Option<Uuid>,
-    actual: Config,
-    sample: Option<capture::Sample>,
 }
 
 #[derive(Default)]
@@ -241,8 +186,6 @@ impl Service {
         let readings = s.readings.as_ref()?;
         if s.phase != Phase::Connected
             || readings.conflict.is_some()
-            || s.sample.recording.is_some()
-            || s.sample.saving
             || s.rate.as_ref().is_some_and(rate::View::pending)
         {
             return None;
@@ -288,15 +231,7 @@ impl Service {
             stop: Some(stop),
             visibility,
             operations,
-            sampling: false,
         });
-        let (previous_epoch, recent) = self
-            .feed
-            .latest
-            .borrow()
-            .as_ref()
-            .map(|s| (Some(s.epoch), s.sample.recent.clone()))
-            .unwrap_or_default();
         self.feed.latest.send_replace(Some(Status {
             epoch,
             port,
@@ -306,7 +241,6 @@ impl Service {
             preview: None,
             readings: None,
             rate: None,
-            sample: capture::View::new(recent),
             error: None,
         }));
         Ok(Some(Worker {
@@ -315,9 +249,6 @@ impl Service {
             visibility: visible,
             operations: receive,
             rate: rate::Rate::new(config),
-            previous_epoch,
-            actual: config,
-            sample: None,
         }))
     }
 
@@ -357,16 +288,6 @@ impl Service {
             .filter(|c| c.epoch == epoch && c.stop.is_some())
             .ok_or(Fault::Stale)?;
         let (reply, response) = oneshot::channel();
-        if active.sampling
-            && matches!(
-                request,
-                Request::Rate(_)
-                    | Request::Verify(_)
-                    | Request::Sample(capture::Request::Start { .. })
-            )
-        {
-            return Err(Fault::Recording);
-        }
         active
             .operations
             .try_send(Operation { request, reply })
@@ -382,9 +303,6 @@ impl Service {
         if expected.is_some_and(|epoch| epoch != active.epoch) {
             return Err(Fault::Stale);
         }
-        if active.sampling {
-            return Err(Fault::Recording);
-        }
         if let Some(stop) = active.stop.take() {
             self.publish(active.epoch, |s| s.phase = Phase::Closing);
             let _ = stop.send(());
@@ -396,17 +314,9 @@ impl Service {
         let _ = self.disconnect(None);
     }
 
-    // Serialize the close decision with Start. No file can be created between
-    // the busy check and accepting the window close.
     pub fn request_close(&self, hub: &crate::ble::Hub) -> crate::ble::OnClose {
         use crate::ble::OnClose;
         let mut current = self.control.lock().unwrap();
-        if let Some(active) = &current.active
-            && active.sampling
-        {
-            self.publish(active.epoch, |s| s.sample.close_blocked = true);
-            return OnClose::Wait;
-        }
         let decision = hub.request_close();
         if !matches!(decision, OnClose::Wait) {
             current.exiting = true;
@@ -418,47 +328,6 @@ impl Service {
             }
         }
         decision
-    }
-
-    fn reserve(&self, epoch: Uuid, ticket: Uuid) -> Result<(), Fault> {
-        let mut current = self.control.lock().unwrap();
-        let active = current
-            .active
-            .as_mut()
-            .filter(|c| c.epoch == epoch && c.stop.is_some() && !c.sampling)
-            .ok_or(Fault::Stale)?;
-        let accepted = self.feed.latest.send_if_modified(|view| {
-            let Some(s) = view.as_mut().filter(|s| {
-                s.epoch == epoch && s.sample.ticket == ticket && s.phase == Phase::Connected
-            }) else {
-                return false;
-            };
-            s.sample.ticket = Uuid::new_v4();
-            s.sample.available = capture::Availability::default();
-            s.sample.saving = true;
-            true
-        });
-        if !accepted {
-            return Err(Fault::Stale);
-        }
-        active.sampling = true;
-        Ok(())
-    }
-
-    fn release(&self, epoch: Uuid, receipt: Option<capture::Receipt>) {
-        let mut current = self.control.lock().unwrap();
-        if let Some(active) = current.active.as_mut().filter(|c| c.epoch == epoch) {
-            active.sampling = false;
-            self.publish(epoch, |s| {
-                s.sample.close_blocked = false;
-                s.sample.saving = false;
-                s.sample.recording = None;
-                if let Some(result) = receipt {
-                    s.sample.recent.insert(0, result);
-                    s.sample.recent.truncate(16);
-                }
-            });
-        }
     }
 
     // Called only after the reader and its Windows handle have been dropped.
@@ -482,27 +351,26 @@ impl Service {
                 s.preview = None;
                 s.readings = None;
                 s.rate = None;
-                s.sample.available = capture::Availability::default();
             }
         });
     }
 }
 
 struct Input {
-    origin: Instant,
     observer: Observer,
     receiver: protocol::Receiver,
-    sequence: u64,
 }
 
 impl Input {
-    fn new() -> Self {
-        let origin = Instant::now();
+    fn new(service: &Service, epoch: Uuid) -> Self {
         Self {
-            origin,
-            observer: Observer::new(origin),
-            receiver: protocol::Receiver::default(),
-            sequence: 0,
+            observer: Observer::new(Instant::now()),
+            receiver: protocol::Receiver::live(
+                &service.bindings,
+                binding::Source::Serial {
+                    connection_epoch: epoch,
+                },
+            ),
         }
     }
 }
@@ -518,7 +386,6 @@ impl Worker {
             return Ok(());
         }
         self.rate = rate::Rate::new(actual);
-        self.actual = actual;
         service.publish(self.epoch, |s| {
             s.actual = Some(actual);
             s.phase = Phase::Connected;
@@ -533,113 +400,11 @@ impl Worker {
         stream: &mut R,
         live: impl Fn(&R) -> bool,
     ) -> Result<(), Fault> {
-        let mut input = Input::new();
-        let result = self.pump(service, stream, live, &mut input).await;
-        if self.sample.is_some() {
-            let fault = result.err().unwrap_or(Fault::Lost);
-            self.save(service, &input, Some(fault)).await;
-        }
-        result
+        let mut input = Input::new(service, self.epoch);
+        self.pump(service, stream, live, &mut input).await
     }
 
-    async fn save(&mut self, service: &Service, input: &Input, fault: Option<Fault>) {
-        if let Some(sample) = self.sample.take() {
-            let time = Arrival::now();
-            service.publish(self.epoch, |s| {
-                s.sample.recording = Some(sample.status(time.at));
-                s.sample.saving = true;
-            });
-            let receipt = sample
-                .finish(time, input.receiver.has_partial_line(), fault)
-                .await;
-            service.release(self.epoch, Some(receipt));
-        }
-    }
-
-    async fn operate(
-        &mut self,
-        service: &Service,
-        input: &Input,
-        request: capture::Request,
-    ) -> Result<(), Fault> {
-        let time = Arrival::now();
-        match request {
-            capture::Request::Start {
-                ticket,
-                mode,
-                confirmed,
-                hardware,
-                firmware,
-            } => {
-                if self.sample.is_some() {
-                    return Err(Fault::Recording);
-                }
-                if !confirmed
-                    || !capture::Availability::check(&input.receiver, time.at, self.rate.pending())
-                        .allows(mode)
-                {
-                    return Err(Fault::NoSource);
-                }
-                service.reserve(self.epoch, ticket)?;
-                self.rate.disarm();
-                let source = capture::Source {
-                    host: service.bindings.host,
-                    epoch: self.epoch,
-                    previous_epoch: self.previous_epoch,
-                    origin: input.origin,
-                    sequence: input.sequence,
-                    actual: self.actual,
-                    partial: input.receiver.has_partial_line(),
-                    prior_conflict: input.receiver.prior_conflict(input.origin),
-                };
-                match capture::Sample::begin(
-                    &service.bindings.directory,
-                    source,
-                    mode,
-                    &hardware,
-                    &firmware,
-                    time,
-                )
-                .await
-                {
-                    Ok(sample) => {
-                        self.sample = Some(sample);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        service.release(self.epoch, None);
-                        Err(e)
-                    }
-                }
-            }
-            capture::Request::Mark { sample_id, step } => self
-                .sample
-                .as_mut()
-                .ok_or(Fault::Stale)?
-                .mark(sample_id, step, input.receiver.has_partial_line(), time),
-            capture::Request::Stop { sample_id } => {
-                if self
-                    .sample
-                    .as_ref()
-                    .is_none_or(|sample| sample.id != sample_id)
-                {
-                    return Err(Fault::Stale);
-                }
-                self.save(service, input, None).await;
-                Ok(())
-            }
-        }
-    }
-
-    async fn write_rate<R: AsyncWrite + Unpin>(
-        &mut self,
-        stream: &mut R,
-        request: rate::Request,
-    ) -> Result<(), Fault> {
-        if self.sample.is_some() {
-            return Err(Fault::Recording);
-        }
-        let command = self.rate.prepare(request, Instant::now())?;
+    async fn write_rate<R: AsyncWrite + Unpin>(stream: &mut R, command: &str) -> Result<(), Fault> {
         let write = async {
             stream.write_all(command.as_bytes()).await?;
             stream.flush().await
@@ -655,38 +420,11 @@ impl Worker {
         let view = input.observer.snapshot(now);
         let readings = input.receiver.snapshot(now);
         let rate = self.rate.snapshot(now);
-        let available = capture::Availability::check(
-            &input.receiver,
-            now,
-            self.rate.pending() || self.sample.is_some(),
-        );
-        let recording = self.sample.as_ref().map(|s| s.status(now));
         service.publish(self.epoch, |s| {
             s.preview = Some(view);
             s.readings = Some(readings);
             s.rate = Some(rate);
-            s.sample.available = available;
-            s.sample.recording = recording;
-            s.sample.saving = false;
         });
-    }
-
-    fn receive(&mut self, input: &mut Input, bytes: &[u8], time: Arrival) -> Result<(), Fault> {
-        input.sequence += 1;
-        input.observer.receive(bytes, time.at, time.wall);
-        let mut block = capture::Block::default();
-        input
-            .receiver
-            .receive_indexed(bytes, time.at, time.wall, |packet, end| {
-                self.rate.observe(packet, time.at);
-                if let Some(sample) = self.sample.as_mut() {
-                    sample.classify(&mut block, packet, end);
-                }
-            });
-        if let Some(sample) = self.sample.as_mut() {
-            sample.accept(time, input.sequence, bytes, block)?;
-        }
-        Ok(())
     }
 
     async fn pump<R: AsyncRead + AsyncWrite + Unpin>(
@@ -711,52 +449,38 @@ impl Worker {
                     self.publish(service, input);
                 }
                 _ = check.tick() => if !live(stream) { return Err(Fault::Lost); },
-                _ = tick.tick() => {
-                    if self.sample.as_ref().is_some_and(capture::Sample::failed) {return Err(Fault::Storage);}
-                    self.publish(service, input);
-                }
+                _ = tick.tick() => self.publish(service, input),
                 Some(op) = self.operations.recv() => {
                     let result = match op.request {
-                        Request::Sample(capture::Request::Start {..}) | Request::Rate(_)
-                            if service.bindings.trials.busy() => Err(Fault::Binding("正在记录试次，请先结束并保存。")),
-                        Request::Verify(_) if self.sample.is_some() => Err(Fault::Recording),
-                        Request::Verify(request) => {
-                            let source = binding::Source::Serial { connection_epoch: self.epoch };
-                            input.receiver.verify(&service.bindings, source, request, Arrival::now())
-                                .await.map_err(Fault::Binding)
-                        }
+                        Request::Configure(request) => input.receiver.configure(request, Arrival::now()).map_err(Fault::Binding),
+                        Request::Rate(_) if service.bindings.trials.busy() => Err(Fault::Binding("录制中无法调频。")),
                         Request::Rate(_) if !input.receiver.identifiable() => Err(Fault::RateGuard),
-                        Request::Rate(request) => self.write_rate(stream, request).await,
-                        Request::Sample(request) => self.operate(service, input, request).await,
+                        Request::Rate(request) => match self.rate.prepare(request, Instant::now()) {
+                            Ok(cmd) => Self::write_rate(stream, cmd).await,
+                            Err(error) => Err(error),
+                        },
                     };
                     self.publish(service, input);
                     let _ = op.reply.send(result);
-                    if result == Err(Fault::RateWrite) || (self.sample.is_some() &&
-                        matches!(result, Err(Fault::Overflow | Fault::Storage))) { return result; }
+                    if result == Err(Fault::RateWrite) { return result; }
                 }
                 result = stream.read(&mut buf) => match result {
                     Ok(0) => return Err(Fault::Lost),
-                    Ok(length) => self.receive(input, &buf[..length], Arrival::now())?,
+                    Ok(length) => {
+                        let now = Arrival::now();
+                        input.observer.receive(&buf[..length], now.at, now.wall);
+                        input.receiver.receive(&buf[..length], now.at, now.wall, |packet| self.rate.observe(packet, now.at));
+                        // Decide only after the whole read: a later row can identify another foot.
+                        if let Some(cmd) = self.rate.after_read(now.at, input.receiver.identifiable() && !service.bindings.trials.busy()) {
+                            Self::write_rate(stream, &cmd).await?;
+                        }
+                    },
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return Err(Fault::Lost),
                 },
             }
         }
     }
-}
-
-#[tauri::command]
-pub fn inspect_serial_text(
-    text: String,
-    request_id: Uuid,
-) -> Result<protocol::Summary, CommandError> {
-    protocol::inspect(&text).ok_or(CommandError {
-        request_id,
-        code: "INVALID_DIAGNOSTIC_TEXT",
-        scope: "serial",
-        message: "请粘贴非空的串口文本，每次最多 64 KiB。",
-        retryable: true,
-    })
 }
 
 #[tauri::command]
@@ -790,8 +514,8 @@ pub async fn serial_action(
         }
         Action::Disconnect { epoch } => service.disconnect(Some(epoch)),
         Action::Preview { epoch, visible } => service.set_preview(epoch, visible),
-        Action::Verify { epoch, request } => {
-            match service.dispatch(epoch, Request::Verify(request)) {
+        Action::Configure { epoch, request } => {
+            match service.dispatch(epoch, Request::Configure(request)) {
                 Ok(reply) => reply.await.unwrap_or(Err(Fault::Stale)),
                 Err(fault) => Err(fault),
             }
@@ -800,12 +524,6 @@ pub async fn serial_action(
             Ok(reply) => reply.await.unwrap_or(Err(Fault::Stale)),
             Err(fault) => Err(fault),
         },
-        Action::Sample { epoch, request } => {
-            match service.dispatch(epoch, Request::Sample(request)) {
-                Ok(reply) => reply.await.unwrap_or(Err(Fault::Stale)),
-                Err(fault) => Err(fault),
-            }
-        }
     };
     result.map_err(|fault| fault.error(request_id))
 }

@@ -30,7 +30,7 @@ function recoveryStep(i: number) {
   if (!foot?.epoch) return '重连原设备'
   if (!foot.reading?.latest || foot.reading.interrupted) return '检查来源'
   const check = foot.check
-  if (!check?.verified || !check.receipt || check.receipt === old?.receipt || check.ticket === old?.ticket) return '重新核验'
+  if (!check?.receipt || check.receipt === old?.receipt || check.ticket === old?.ticket) return '等待新数据'
   const { pressure, imu } = check.calibration
   if (calibrating(check.calibration)) return '等待校准'
   if (!props.trial.draft.rawOnly && (pressure.state !== 'ready' || imu.state !== 'ready')) return '归零与校准'
@@ -151,7 +151,7 @@ async function act(step: Control | 'show') {
     </template>
     <dialog ref="restore" aria-labelledby="restore-foot" @cancel="pending && $event.preventDefault()">
       <h2 id="restore-foot">恢复{{ chosen?.side.short === 'L' ? '左脚' : '右脚' }}录制</h2>
-      <p>请确认仍是原鞋垫，已重新核验六点{{ trial.draft.rawOnly ? '' : '并完成归零与静止校准' }}。中断期间不会补入预览数据。</p>
+      <p>请确认已接回原鞋垫{{ trial.draft.rawOnly ? '' : '并完成归零与静止校准' }}。中断期间不会补入预览数据。</p>
       <p v-if="problem" role="alert" class="warning">{{ problem }}</p>
       <footer>
         <button class="secondary" :disabled="pending" @click="restore?.close()">取消</button>
@@ -176,8 +176,7 @@ async function act(step: Control | 'show') {
       </footer>
     </dialog>
     <p v-if="serialConflict" class="warning" role="alert">
-      来源冲突，核验已锁定。保留当前试次，待鞋垫供电稳定后断开并重连原串口。
-      逐脚重新核验{{ trial.draft.rawOnly ? '' : '、归零并完成静止校准' }}，再确认恢复。中断期间不补写。
+      来源冲突，请重连原串口{{ trial.draft.rawOnly ? '' : '并重新校准' }}后确认恢复。
       <button class="link" @click="$emit('devices')">前往串口</button>
     </p>
     <p v-if="problem || (trial.message && !serialConflict)" class="warning" role="alert">{{ problem || trial.message }}</p>

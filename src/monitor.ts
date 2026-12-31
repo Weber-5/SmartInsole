@@ -25,8 +25,8 @@ export function liveFeet(feet: Foot[], trial: TrialProgress | undefined): Signal
   return feet.map(({ side, check, reading, source, status, conflict, link }, i) => {
     const input = trial?.draft.inputs[i]
     const lost = trial && input && (trial.lost[i] || input.receipt !== check?.receipt)
-    const valid = !lost && check?.verified && !reading?.interrupted
-    const footStatus = valid ? (trial?.phase === 'paused' ? '暂停中 · 仅预览' : '足侧已核验') : status
+    const valid = !lost && !!check?.receipt && !reading?.interrupted
+    const footStatus = valid ? (trial?.phase === 'paused' ? '暂停中 · 仅预览' : '接收中') : status
     return {
       side, source, status: lost ? '录制中断' : trial && !input ? '仅预览 · ' + footStatus : footStatus,
       lastRxMs: reading?.lastRxMs, frequencyHz: reading?.frequencyHz, count: reading?.count,

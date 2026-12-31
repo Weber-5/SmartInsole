@@ -7,9 +7,8 @@
   "local": true,
   "permissions": [
     "allow-get-snapshot", "allow-save-settings", "core:window:allow-close",
-    "allow-list-serial-ports", "allow-inspect-serial-text", "allow-serial-action", "allow-subscribe-serial", "allow-ack-serial",
+    "allow-list-serial-ports", "allow-serial-action", "allow-subscribe-serial", "allow-ack-serial",
     "allow-ble-action", "allow-subscribe-ble", "allow-ack-ble",
-    "allow-list-ble-samples", "allow-inspect-ble-sample",
     "allow-trial-action", "allow-subscribe-trial", "allow-ack-trial"
   ]
 }

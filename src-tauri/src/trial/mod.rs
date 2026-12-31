@@ -75,9 +75,9 @@ pub struct Draft {
 }
 
 const BUSY: &str = "已有试次正在采集或保存，请先结束当前试次。";
-const NO_SOURCE: &str = "请连接所选脚并完成六点核验，确认有实时数据后重新检查。";
+const NO_SOURCE: &str = "请连接所选脚，收到有效数据后重试。";
 const DUPLICATE: &str = "同一受试者和动作已有该试次编号，请更换编号。";
-const LOSS: &str = "录制中断。请在设备管理重新核验原鞋垫，确认恢复或结束保存。";
+const LOSS: &str = "录制中断。请接回原鞋垫，确认恢复或结束保存。";
 const OVERLOAD: &str = "原始数据写入队列已满或已关闭，已停止接纳。请核对已提交位置及未确认尾部。";
 const EMPTY: &str = "未收到本次启动后的完整有效帧，未创建正式试次。";
 const STORAGE: &str = "本地写入或核对失败，请检查保存位置与剩余空间。";
@@ -126,14 +126,13 @@ pub struct Device {
     source: Source,
     endpoint: Value,
     calibration: Profile,
-    confirmed_channels: Vec<u8>,
     frequency_hz: Option<f64>,
 }
 
 impl Device {
     pub fn from_reading(reading: &Reading, source: Source, endpoint: Value) -> Option<Self> {
         let check = &reading.check;
-        if !check.verified || reading.latest.is_none() || reading.interrupted {
+        if reading.latest.is_none() || reading.interrupted {
             return None;
         }
         // Older readers interpret any non-null layout as physically confirmed.
@@ -152,7 +151,6 @@ impl Device {
             source,
             endpoint,
             calibration: check.calibration.clone(),
-            confirmed_channels: check.order.clone(),
             frequency_hz: reading.frequency_hz,
         })
     }
@@ -547,7 +545,7 @@ impl State {
         if let [Some(left), Some(right)] = devices
             && (left.binding == right.binding || !left.source.independent(right.source))
         {
-            return Err("双脚须分别核验，请检查两脚的来源和连接代次。");
+            return Err("双脚来源不匹配，请检查连接方式。");
         }
         Ok(())
     }

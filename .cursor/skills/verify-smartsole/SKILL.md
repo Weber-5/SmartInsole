@@ -1,6 +1,6 @@
 ---
 name: verify-smartsole
-description: 检查 Smartsole 的测试环境、GitHub 原生前置依赖和人工实测停点。在真实 Windows Tauri 桌面构建可用后，用 Playwright 驱动独立 WebView2，留存截图、操作日志与回读证据。
+description: 检查 Smartsole 的测试环境、任务计划状态和人工实测边界。在真实 Windows Tauri 桌面构建可用后，用 Playwright 驱动独立 WebView2，留存截图、操作日志与回读证据。
 ---
 
 # Smartsole 项目级验证技能
@@ -13,7 +13,7 @@ description: 检查 Smartsole 的测试环境、GitHub 原生前置依赖和人�
 
 1. Windows x64，Node.js 22.12+、npm、Git、GitHub CLI 和 WebView2。依赖仅安装到测试目录。在仓库根目录执行 `npm.cmd --prefix verification ci`。新机器需能访问 npm 或已具备缓存。
 2. 执行 `npm.cmd --prefix verification run check`。要求退出码 0，报告中 `scope` 为 `verification-environment`，`appVerified` 和 `hardwareVerified` 均为 false。这一步不访问蓝牙、不启动应用、不写 GitHub。
-3. 执行 `npm.cmd --prefix verification run gate` 查询可开工票，明确核验一张票可执行 `npm.cmd --prefix verification run gate -- 1`。网络、认证、依赖或人工证据不可靠时停止。
+3. `npm.cmd --prefix verification run gate` 只读查询 GitHub。原计划已撤销。`NO_PLAN` 表示没有可领取的任务，不作为实测证据。新的票务计划按 [工作约定](../../../AGENTS.md) 核实。
 4. 仅在开发者交付真实桌面目标后绑定。先核实该版本支持 `SMARTSOLE_DATA_DIR` 独立目录、`SMARTSOLE_VERIFY_HIDDEN` 后台运行、独立 WebView2 用户配置和无设备启动。只有证据确凿时才设置隔离确认。以下命令用交互输入选择仓库内已经构建的程序，不自动搜索或编译。
 
    ```powershell
@@ -24,7 +24,7 @@ description: 检查 Smartsole 的测试环境、GitHub 原生前置依赖和人�
    ```
 
    若应用还没有独立数据目录，不设置上述变量，不启动测试。目标路径或文件缺失时，命令以 2 和 `WAITING_FOR_APP` 结束。其他前提不满足也不得记为成功。完成验收后释放上述三个会话环境变量。
-5. 目标应从空目录直接进入可用的工作区，无需数据库种子或登录。入口为内嵌应用的本地来源。按 [构建与验收](../../../README.md) 选择已生成的程序，逐票核对 [驱动](../../../verification/desktop.mjs) 和 [用例](../../../verification/journeys.mjs)。每个功能测试只覆盖其已具备的前提。
+5. 目标应从空目录直接进入可用的工作区，无需数据库种子或登录。入口为内嵌应用的本地来源。按 [构建与验收](../../../README.md) 选择已生成的程序，核对 [驱动](../../../verification/desktop.mjs) 和 [用例](../../../verification/journeys.mjs)。每个功能测试只覆盖其已具备的前提。
 
 ## Doctor
 
@@ -36,7 +36,7 @@ description: 检查 Smartsole 的测试环境、GitHub 原生前置依赖和人�
 
 - 查看 [桌面验收路径](features/README.md)。目标就绪后按实际支持范围逐项运行。完整桌面命令为 `npm.cmd --prefix verification run desktop -- run all`。未实现的路径记录为待验证，不得删掉断言或用另一入口的结果代替。
 - 使用应用真实的控件名称、键盘和操作路径，优先选角色和可访问名称。不得直接改 Vue 状态、调用内部写命令或注入假读数代替用户操作。未来实现变化时校准测试选择器，保留验收语义。
-- `all` 和 `bluetooth` 需要已开启的 Windows BLE 适配器，将实际扫描但不选择或连接设备。单独运行其他路径不会触发扫描。隔离目录退出即清理，用户实测必须另用正常桌面实例。自动回归不包含鞋垫实测。到达 #4、#19、#22、#31 必须按 [工作约定](../../../AGENTS.md) 停等。
+- `all` 和 `bluetooth` 需要已开启的 Windows BLE 适配器，将实际扫描但不选择或连接设备。单独运行其他路径不会触发扫描。隔离目录退出即清理，用户实测必须另用正常桌面实例。自动回归不包含鞋垫实测。实机部分按 [工作约定](../../../AGENTS.md) 交接。
 
 ## Evidence
 
@@ -56,7 +56,6 @@ description: 检查 Smartsole 的测试环境、GitHub 原生前置依赖和人�
 ## Helpers
 
 - `npm.cmd --prefix verification test` 只跑测试用例。完整环境检查用 `npm.cmd --prefix verification run check`。
-- T04 取证后，针对用户指定的单份本地诊断文件执行 `npm.cmd --prefix verification run sample:check -- <文件名>`。从应用数据目录下的 diagnostics 只读核对。0 表示文件结构和计数一致，2 表示不完整片段，1 表示输入或核对出错。均不等于实物通过。未收到实测反馈前不要自行查找用户文件。见[本地复核](../../../README.md#只读复核本地留样)。
 - `npm.cmd --prefix verification run windows:bundle` 检查已构建的 NSIS 包、WebView2 签名和包内程序，输出版本化交接目录，不执行安装。部署验收见 [Windows x64 离线交付](../../../README.md#windows-x64-离线交付)。基础图形使用独立的 `webview-basic` 配置目录。
-- `npm.cmd --prefix verification run gate` 访问当前 GitHub 原生依赖，只读。测试连接方式见 [Playwright 的 WebView2 指南](https://playwright.dev/docs/webview2)。
+- `npm.cmd --prefix verification run gate` 只读核对 GitHub 任务计划。测试连接方式见 [Playwright 的 WebView2 指南](https://playwright.dev/docs/webview2)。
 - 桌面工具由 `npm.cmd --prefix verification run desktop -- run all` 统一调用，包含进程核验、驱动、用例和清理，不能直接跳过进程核验。新功能落地后维护功能地图及真实可验证断言。可用 `/maintain-verification-skill` 复查地图（若已安装）。

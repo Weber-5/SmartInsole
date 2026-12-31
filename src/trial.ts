@@ -86,7 +86,7 @@ const review = z.object({
   snapshot: identity.extend({
     trialId: z.uuid(), schema: z.enum(['smartsole.trial.v1', 'smartsole.trial.v2', 'smartsole.trial.v3', 'smartsole.trial.v4']), appVersion: z.string(),
     devices: z.tuple([device, device]), partNo: z.int().positive().optional(),
-    preferences: experiment.omit({ port: true }).optional(),
+    preferences: z.object(experiment.shape).optional(),
   }),
   path: z.string(), count, counts, state: z.enum(['completed', 'incomplete']),
   startedMs: stamp, endedMs: stamp.nullable(), reason: z.string().nullable(), durationMs: count.nullable(),
@@ -118,7 +118,7 @@ export const phaseName = {
 }
 
 export const causeName = {
-  silent: '停报', disconnected: '连接已断开', invalidated: '核验失效', delayed: '接收间隔过长', verified: '核验后恢复',
+  silent: '停报', disconnected: '连接已断开', invalidated: '来源失效', delayed: '接收间隔过长', verified: '恢复连接',
 }
 
 type Action =

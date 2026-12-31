@@ -5,11 +5,10 @@ import { closeWindow, errorMessage, getSnapshot, sides, type Settings, type Snap
 import { footStatus } from './binding'
 import { liveFeet } from './monitor'
 import { preferences as options } from './preferences'
-import { isSampling, listPorts, serialAction, useSerial } from './serial'
+import { useSerial } from './serial'
 import { active, scanning, useBle, type Transport } from './ble'
 import MonitorView from './views/MonitorView.vue'
 import DevicesView from './views/DevicesView.vue'
-import FootChecks from './components/FootChecks.vue'
 import LayoutDialog from './components/LayoutDialog.vue'
 import SignalBoard from './components/SignalBoard.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
@@ -55,8 +54,6 @@ const { state: serial, problem: serialError, subscribe: refreshSerial } = useSer
 const { state: ble, problem: bleError, subscribe: refreshBle } = useBle()
 const transport = ref<Transport>('serial')
 const openLinks = computed(() => ble.value?.links.filter(active) ?? [])
-const sampling = computed(() => openLinks.value.some((s) => s.recording || s.saving))
-const serialSampling = computed(() => isSampling(serial.value))
 const diagnosing = computed(() => serial.value?.phase === 'connected' || openLinks.value.length > 0)
 const monitorTransport = computed(() => {
   if (recording.value && trial.value) {
@@ -66,6 +63,8 @@ const monitorTransport = computed(() => {
       if (openLinks.value.some((l) => l.readings?.sides.some((s) => s.check.receipt === input.receipt))) return 'ble'
     }
   }
+  if (serial.value?.readings?.sides.some((s) => s.check.receipt)) return 'serial'
+  if (openLinks.value.some((l) => l.readings?.sides.some((s) => s.check.receipt))) return 'ble'
   const subscribed = openLinks.value.some((link) => link.phase === 'subscribed')
   if (serial.value?.phase === 'connected') return subscribed ? transport.value : 'serial'
   if (subscribed) return 'ble'
@@ -73,30 +72,17 @@ const monitorTransport = computed(() => {
 const feet = computed(() => sides.map((s) => monitorTransport.value === 'ble'
   ? footStatus(s, null, ble.value?.links) : footStatus(s, serial.value)))
 const signals = computed(() => liveFeet(feet.value, recording.value ? trial.value ?? undefined : undefined))
-const verified = computed(() => feet.value.some((f) => f.check?.verified))
-function showBluetooth() {
-  transport.value = 'ble'
-  current.value = 'devices'
-}
-function showSerial() {
-  transport.value = 'serial'
-  current.value = 'devices'
-}
-watch(() => serial.value?.sample.closeBlocked, (blocked) => { if (blocked) showSerial() })
-watch(serial, () => {
-  if (serialSampling.value) showSerial()
-}, { once: true })
-watch(() => ble.value?.closeBlocked, (blocked) => { if (blocked) showBluetooth() })
 watch(ble, () => {
-  if (!serialSampling.value && (openLinks.value.length || scanning(ble.value))) showBluetooth()
+  if (openLinks.value.length || scanning(ble.value)) {
+    transport.value = 'ble'
+    current.value = 'devices'
+  }
 }, { once: true })
 const connection = computed(() => {
   if (serialError.value || bleError.value) return '设备状态未知'
-  if (serialSampling.value) return serial.value?.sample.saving ? '串口文件处理中' : '串口留样中'
-  if (sampling.value) return '蓝牙留样中'
-  if (ble.value?.dualReady) return '蓝牙 · 双脚已核验'
-  if (serial.value?.phase === 'connected' && serial.value.readings?.dualReady) return '串口 · 双脚已核验'
-  if (openLinks.value.length) return '蓝牙诊断 · ' + openLinks.value.length + ' 路'
+  if (ble.value?.dualReady) return '蓝牙 · 双脚已连接'
+  if (serial.value?.phase === 'connected' && serial.value.readings?.dualReady) return '串口 · 双脚已连接'
+  if (openLinks.value.length) return '蓝牙 · ' + openLinks.value.length + ' 路'
   if (serial.value?.phase === 'connected') return '串口已打开'
   if (serial.value?.phase === 'closing') return '正在断开串口'
   if (serial.value?.phase === 'opening') return '正在连接串口'
@@ -108,8 +94,6 @@ const connection = computed(() => {
 
 function applyPreferences(settings: Settings) {
   options.value = settings.experiment
-  // A scan can be restored by the native feed before the settings arrive.
-  if (!diagnosing.value && !scanning(ble.value)) transport.value = options.value.transport
 }
 
 async function load() {
@@ -146,27 +130,6 @@ async function exit() {
     problem.value = errorMessage(error)
   }
 }
-
-// Only the selected receiver may be reopened after an unexpected loss.
-// No saved binding, calibration, subscription or recording is resumed here.
-watch(() => serial.value?.phase, (phase, previous, cleanup) => {
-  const device = serial.value
-  const config = options.value
-  const port = config.port
-  if (previous !== 'connected' || phase !== 'failed' || device?.error?.code !== 'SERIAL_LOST'
-    || !config.autoReconnect || !port || port.name !== device.port.name || port.description !== device.port.description) return
-  const timer = window.setTimeout(async () => {
-    try {
-      const found = (await listPorts()).find((p) => p.name === port.name && p.description === port.description)
-      if (options.value !== config || serial.value?.epoch !== device.epoch || serial.value.phase !== 'failed') return
-      if (found) await serialAction({ type: 'connect', port: found, config: config.serial })
-      else problem.value = '未找到原串口，请重新插入接收器并在设备管理中连接。'
-    } catch (e) {
-      problem.value = errorMessage(e)
-    }
-  }, 1800)
-  cleanup(() => window.clearTimeout(timer))
-})
 
 watchEffect(() => {
   document.documentElement.dataset.appearance = snapshot.value?.settings.appearance ?? 'system'
@@ -227,7 +190,7 @@ onMounted(load)
           <button class="secondary" @click="current = 'devices'">
             <SlidersHorizontal aria-hidden="true" />查看设备
           </button>
-          <button v-if="!recording" class="primary" :disabled="!!trialError || serialSampling || sampling" @click="newTrial()">
+          <button v-if="!recording" class="primary" :disabled="!!trialError" @click="newTrial()">
             <Plus aria-hidden="true" />{{ resume ? '继续填写试次' : '新建试次' }}
           </button>
         </div>
@@ -251,23 +214,14 @@ onMounted(load)
       <div v-if="bleError" class="row warning" role="alert">
         {{ bleError }}<button class="link" @click="refreshBle">重新读取蓝牙状态</button>
       </div>
-      <div v-if="ble?.closeBlocked || serial?.sample.closeBlocked" class="warning" role="alert">
-        正在留样或校验文件，请先停止并保存，待结果出现后再退出。
-      </div>
-      <div v-if="serialSampling && (current !== 'devices' || transport !== 'serial')" class="row return-to-sample">
-        <span>串口诊断留样中 · 未创建正式试次</span>
-        <button class="link" @click="showSerial">返回串口留样</button>
-      </div>
-      <div v-if="sampling && (current !== 'devices' || transport !== 'ble')" class="row return-to-sample">
-        <span>蓝牙诊断留样中 · 未创建正式试次</span>
-        <button class="link" @click="showBluetooth">返回留样</button>
-      </div>
-      <template v-if="current === 'monitor' && monitorTransport && verified">
-        <p v-if="monitorTransport === 'serial' && serial?.readings?.lastError" class="warning">最近异常 · {{ serial.readings.lastError }}</p>
+      <template v-if="current === 'monitor' && monitorTransport">
+        <p v-if="monitorTransport === 'serial' && serial?.readings?.conflict" class="warning" role="alert">{{ serial.readings.conflict }}</p>
+        <p v-else-if="monitorTransport === 'serial' && serial?.readings?.lastError" class="warning">最近异常 · {{ serial.readings.lastError }}</p>
+        <template v-if="monitorTransport === 'ble'">
+          <p v-for="link in openLinks.filter((l) => l.readings?.conflict)" :key="link.epoch" class="warning" role="alert">{{ link.readings?.conflict }}</p>
+        </template>
         <SignalBoard :feet="signals" />
       </template>
-      <FootChecks v-else-if="current === 'monitor' && monitorTransport"
-        :serial="serial" :ble="ble" :transport="monitorTransport" readonly />
       <MonitorView v-else-if="current === 'monitor' && !trial" :snapshot="snapshot" :diagnosing="diagnosing" />
       <p v-else-if="current === 'monitor'" class="hint">当前没有实时信号，请在设备管理中核对连接。</p>
       <DevicesView v-else-if="current === 'devices'" :snapshot="snapshot" :serial="serial"
@@ -283,11 +237,11 @@ onMounted(load)
         <button class="secondary" @click="current = 'devices'">查看设备</button>
       </section>
     </main>
-    <SettingsDialog ref="preferences" :snapshot="snapshot" :serial="serial" :ble="ble" :recording="recording" @saved="saved" />
+    <SettingsDialog ref="preferences" :snapshot="snapshot" :recording="recording" @saved="saved" />
     <LayoutDialog ref="layoutDialog" :feet="feet"
       :blocked="recording || !!serialError || !!bleError || !!trialError" />
     <TrialDialog ref="trialDialog" :serial="serial" :ble="ble"
-      :blocked="!!trialError || !!serialError || !!bleError || serialSampling || sampling || recording"
+      :blocked="!!trialError || !!serialError || !!bleError || recording"
       @devices="resume = true; current = 'devices'" @started="current = 'monitor'" />
   </div>
   <div v-else class="empty-state startup">

@@ -35,7 +35,7 @@ fn opening_in_the_middle_of_a_frame_never_poisons_the_following_complete_rows() 
                 assert_eq!(summary.sides[index].count, "2");
                 assert!(summary.sides[index].latest.is_some());
                 assert_eq!(summary.sides[1 - index].count, "0");
-                assert!(!summary.dual_ready && !summary.sides[index].check.verified);
+                assert!(!summary.dual_ready && summary.sides[index].check.receipt.is_none());
             }
         }
     }
@@ -85,89 +85,6 @@ fn damaged_decimals_never_refresh_a_serial_reading_or_its_diagnostic() {
         assert_eq!(after.diagnostic, before.diagnostic);
         assert_eq!(after.check.ticket, before.check.ticket);
     }
-    let pasted = inspect(&format!("{}\n{row}", damaged.join("\n"))).unwrap();
-    assert_eq!(pasted.invalid, damaged.len().to_string());
-    assert_eq!(pasted.sides[1].count, "1");
-    assert!(pasted.sides[1].latest.is_some());
-}
-
-#[test]
-#[ignore = "Requires a local T04 serial capture or the T19 reconnect diagnostic"]
-fn replay_serial_capture() {
-    use std::io::{BufRead, BufReader};
-
-    let path = std::env::var_os("SMARTSOLE_CHECK_SERIAL").unwrap();
-    let file = BufReader::new(std::fs::File::open(path).unwrap());
-    let start = Instant::now();
-    let mut rx = Receiver::default();
-    let mut blocks = 0;
-    let mut first_lock = None;
-    let mut rejected = 0;
-    let mut end = None;
-    let mut at = start;
-    for line in file.lines() {
-        let record: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let number = |key: &str| record[key].as_str().unwrap().parse::<u64>().unwrap();
-        match record["type"].as_str().unwrap() {
-            "header" => assert_eq!(record["startsMidLine"], false),
-            "end" => end = Some(record),
-            "block" => {
-                blocks += 1;
-                at = start + Duration::from_nanos(number("rxNs"));
-                let wall = UNIX_EPOCH + Duration::from_millis(number("unixMs"));
-                let hex = record["hex"].as_str().unwrap();
-                let bytes: Vec<_> = (0..hex.len())
-                    .step_by(2)
-                    .map(|n| u8::from_str_radix(&hex[n..n + 2], 16).unwrap())
-                    .collect();
-                let mut old = record["rowEnds"].as_array().unwrap().iter().peekable();
-                rx.receive_indexed(&bytes, at, wall, |packet, offset| {
-                    if let Packet::Frame(label, _) = packet {
-                        assert_eq!(old.next(), Some(&json!([offset, label])));
-                    } else if old.peek().is_some_and(|row| row[0] == offset) {
-                        assert_eq!(packet, Packet::Bad(Invalid::Precision));
-                        assert_eq!(old.next(), Some(&json!([offset, "L"])));
-                        rejected += 1;
-                    }
-                });
-                assert!(old.next().is_none());
-                if !rx.identifiable() {
-                    first_lock.get_or_insert(number("streamBlock"));
-                }
-                if first_lock.is_some() {
-                    assert!(!rx.identifiable());
-                    assert_eq!(rx.last_frames(), [None; 2]);
-                }
-            }
-            _ => {}
-        }
-    }
-    let end = end.unwrap();
-    let view = rx.snapshot(at);
-    let counts = view.sides.each_ref().map(|s| &s.count);
-    println!(
-        "blocks={blocks} frames={counts:?} rejected={rejected} invalid={} notices={} first_lock={first_lock:?}",
-        view.invalid, view.notices
-    );
-    assert_eq!(end["blocks"], blocks.to_string());
-    assert_eq!(end["endsMidLine"], false);
-    assert_eq!(end["notices"], view.notices);
-    if end["complete"] == true {
-        assert_eq!(rejected, 0);
-        assert_eq!(first_lock, None);
-        assert_eq!(end["framesLR"], json!(counts));
-        assert_eq!(end["invalid"], view.invalid);
-    } else {
-        assert_eq!(first_lock, Some(922));
-        assert_eq!(rejected, 34);
-        assert_eq!(json!(counts), json!(["2779", "6585"]));
-        assert_eq!(view.invalid, "96");
-        assert!(view.conflict.unwrap().contains("缺少足侧"));
-        assert!(!view.dual_ready);
-        for foot in view.sides {
-            assert!(!foot.check.verified && foot.latest.is_none() && foot.diagnostic.is_some());
-        }
-    }
 }
 
 #[test]
@@ -203,7 +120,7 @@ fn serial_interleaving_skips_only_the_two_broken_lines() {
             for (i, s) in view.sides.iter().enumerate() {
                 assert_eq!(s.count, if s.wire_label == inner_tag { "9" } else { "1" });
                 assert_eq!(s.check.ticket, before.sides[i].check.ticket);
-                assert!(!s.check.verified);
+                assert!(s.check.receipt.is_none());
             }
             rx.receive(both.as_bytes(), now, UNIX_EPOCH, |_| {});
             let after = rx.snapshot(now);
@@ -274,12 +191,10 @@ fn interleaving_needs_a_matching_serial_pair_in_the_same_burst() {
         now + Duration::from_millis(2),
     );
     assert!(!rx.identifiable());
-    let paste = inspect(&format!("{both}{mixed}{tail}\r\n")).unwrap();
-    assert_eq!(paste.last_error.as_deref(), Some("足侧须为 L 或 R"));
 }
 
 #[test]
-fn unknown_labels_and_untagged_rows_after_a_boundary_block_verification() {
+fn unknown_labels_and_untagged_rows_after_a_boundary_block_recording() {
     let at = Instant::now();
     let row = format!("{}\r\n", EXAMPLES.lines().next().unwrap());
     let no_tag = &row[2..];
@@ -300,17 +215,14 @@ fn unknown_labels_and_untagged_rows_after_a_boundary_block_verification() {
             assert!(
                 view.sides
                     .iter()
-                    .all(|s| s.latest.is_none() && !s.check.verified)
+                    .all(|s| s.latest.is_none() && s.check.receipt.is_none())
             );
         }
     }
-    let text = inspect(&format!("{no_tag}{row}")).unwrap();
-    assert_eq!(text.invalid, "1");
-    assert_eq!(text.last_error.as_deref(), Some("足侧须为 L 或 R"));
 }
 
 #[test]
-fn empty_tag_stops_verification_but_complete_serial_rows_still_update_diagnostics() {
+fn empty_tag_stops_live_data_but_complete_serial_rows_still_update_diagnostics() {
     let mut rx = Receiver::default();
     let now = Instant::now();
     let mut rows = EXAMPLES.lines();
@@ -342,11 +254,11 @@ fn empty_tag_stops_verification_but_complete_serial_rows_still_update_diagnostic
     assert_eq!(view.sides[0].frequency_hz, Some(0.5));
     assert_eq!(view.sides[1].frequency_hz, Some(1.0));
     assert!(view.conflict.is_some() && !view.dual_ready);
-    assert_eq!(rx.last_frames(), [None; 2]);
+    assert!(rx.snapshot(now).sides.iter().all(|s| s.latest.is_none()));
     for (old, s) in before.sides.iter().zip(&view.sides) {
         assert!(s.latest.is_none() && !s.interrupted);
         assert_eq!(s.diagnostic, old.latest);
-        assert!(!s.check.verified && s.check.drop_v.is_none());
+        assert!(s.check.receipt.is_none());
         assert_eq!(s.last_rx_ms.as_deref(), Some("1000"));
     }
     let later = t + Duration::from_secs(4);
@@ -363,53 +275,8 @@ fn empty_tag_stops_verification_but_complete_serial_rows_still_update_diagnostic
         reopened
             .sides
             .iter()
-            .all(|s| s.latest.is_some() && s.diagnostic.is_none() && !s.check.verified)
+            .all(|s| s.latest.is_some() && s.diagnostic.is_none() && s.check.receipt.is_none())
     );
-}
-
-#[test]
-fn serial_conflict_evidence_is_masked_frozen_and_scoped_to_the_connection() {
-    let at = Instant::now();
-    let mut rx = Receiver::default();
-    let row = EXAMPLES.lines().next().unwrap();
-    let good = format!("{row}\r\n");
-    rx.receive(good.as_bytes(), at, UNIX_EPOCH, |_| {});
-    rx.receive(b"L,-1.23R,456\r\n", at, UNIX_EPOCH, |_| {});
-    assert!(rx.prior_conflict(at).is_none());
-    let unknown = format!("DEVICE-123,{}\r\n", &row[2..]);
-    let later = at + Duration::from_millis(100);
-    for byte in unknown.as_bytes() {
-        rx.receive(&[*byte], later, UNIX_EPOCH, |_| {});
-    }
-    let evidence = rx.prior_conflict(at).unwrap();
-    assert_eq!(evidence["previous"]["shape"], "L,-#.##R,###");
-    assert_eq!(evidence["previous"]["rxNs"], "0");
-    assert_eq!(evidence["trigger"]["rxNs"], "100000000");
-    assert_eq!(evidence["trigger"]["recentLR"], json!([false, true]));
-    let shape = evidence["trigger"]["shape"].as_str().unwrap();
-    assert!(shape.starts_with("??????-###,-#.######,"));
-    assert!(!shape.bytes().any(|b| b.is_ascii_digit()));
-    rx.receive(
-        format!("{LEGACY}\r\n{good}").as_bytes(),
-        later,
-        UNIX_EPOCH,
-        |_| {},
-    );
-    assert_eq!(rx.prior_conflict(at).unwrap(), evidence);
-    assert!(
-        rx.snapshot(later)
-            .conflict
-            .unwrap()
-            .contains("未知足侧标签")
-    );
-    for mut fresh in [Receiver::default(), Receiver::ble()] {
-        assert!(fresh.prior_conflict(at).is_none());
-        fresh.receive(unknown.as_bytes(), at, UNIX_EPOCH, |_| {});
-        assert_eq!(
-            fresh.prior_conflict(at).is_some(),
-            fresh.kind == InputKind::Serial
-        );
-    }
 }
 
 #[test]
@@ -477,7 +344,7 @@ fn raw_prompts_errors_and_empty_windows_never_keep_a_binding_alive() {
     let recovered = rx.snapshot(start + Duration::from_secs(7));
     assert!(recovered.sides[1].latest.is_some());
     assert!(recovered.sides[1].frequency_hz.is_none());
-    assert!(!recovered.sides[1].check.verified);
+    assert!(recovered.sides[1].check.receipt.is_none());
 }
 
 #[test]
@@ -526,11 +393,20 @@ fn legacy_vector_uses_the_same_framer_without_enabling_protocol_guessing() {
     );
 }
 
+fn serial_rows(rows: &[&str]) -> Summary {
+    let mut rx = Receiver::default();
+    let now = Instant::now();
+    for row in rows {
+        rx.receive(format!("{row}\r\n").as_bytes(), now, UNIX_EPOCH, |_| {});
+    }
+    rx.snapshot(now)
+}
+
 #[test]
 fn serial_labels_follow_the_physical_foot_even_when_the_right_foot_arrives_first() {
     let right = "L,1.000000,2.000000,3.000000,4.000000,5.000000,6.000000,3.000000,3.000000,3.000000,3.000000,3.000000,0.210000,4.50";
     let left = "R,-1.000000,-2.000000,-3.000000,-4.000000,-5.000000,-6.000000,3.000000,3.000000,3.000000,3.000000,3.000000,0.250000,4.48";
-    let [l, r] = inspect(&format!("{right}\n{left}\n{right}")).unwrap().sides;
+    let [l, r] = serial_rows(&[right, left, right]).sides;
     assert_eq!((l.count.as_str(), r.count.as_str()), ("1", "2"));
     let (l, r) = (l.latest.unwrap(), r.latest.unwrap());
     assert_eq!((l.fsr_v[5], r.fsr_v[5]), (0.25, 0.21));
@@ -566,7 +442,7 @@ fn both_documented_rows_survive_every_byte_split() {
             assert!(summary.sides[1 - index].latest.is_none());
         }
     }
-    let readings = inspect(EXAMPLES).unwrap().sides;
+    let readings = serial_rows(&EXAMPLES.lines().collect::<Vec<_>>()).sides;
     let left = readings[0].latest.unwrap();
     let right = readings[1].latest.unwrap();
     assert_eq!(right.acceleration_g, [-0.071045, -0.014648, 1.012451]);
@@ -585,7 +461,7 @@ fn both_documented_rows_survive_every_byte_split() {
     assert!(
         readings
             .iter()
-            .all(|s| s.last_rx_ms.is_none() && s.frequency_hz.is_none())
+            .all(|s| s.last_rx_ms.as_deref() == Some("0") && s.frequency_hz.is_none())
     );
 }
 
@@ -608,7 +484,12 @@ fn a_new_connection_notice_or_old_block_invalidates_the_current_epoch_checks() {
     rx.receive(data.as_bytes(), current, UNIX_EPOCH, |_| {});
     let notice = format!("{} CONNECTED 0\r\n", ["00"; 6].join(":"));
     rx.receive(notice.as_bytes(), current, UNIX_EPOCH, |_| {});
-    assert_eq!(rx.last_frames(), [None; 2]);
+    assert!(
+        rx.snapshot(current)
+            .sides
+            .iter()
+            .all(|s| s.latest.is_none())
+    );
     assert!(rx.snapshot(current).sides.iter().all(|s| s.interrupted));
 }
 
@@ -616,7 +497,7 @@ fn a_new_connection_notice_or_old_block_invalidates_the_current_epoch_checks() {
 fn missing_right_p6_is_reported_without_reusing_the_opposite_foot() {
     let broken = "L,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,,4.00";
     let valid = "R,0.000000,0.000000,1.000000,1.000000,2.000000,3.000000,3.000000,3.000000,3.000000,3.000000,3.000000,0.000000,4.00";
-    let result = inspect(&format!("{broken}\n{valid}")).unwrap();
+    let result = serial_rows(&[broken, valid]);
     assert_eq!(result.last_error.as_deref(), Some("右脚 P6 存在空字段"));
     assert_eq!(result.sides[1].count, "0");
     assert!(result.sides[1].latest.is_none());
@@ -710,21 +591,4 @@ fn reject_bad_terminators_and_discard_giant_lines_then_recover() {
     );
     assert_eq!(rx.last_error, Some(Invalid::Stale));
     assert_eq!(rx.snapshot(now + SILENCE).sides[1].count, "2");
-}
-
-#[test]
-fn offline_text_has_a_byte_limit_and_does_not_survive_reinspection() {
-    assert!(inspect(" \t").is_none());
-    assert!(inspect(&"x".repeat(MAX_TEXT + 1)).is_none());
-    assert_eq!(inspect(EXAMPLES).unwrap().sides[1].count, "1");
-    assert_eq!(inspect(LEGACY).unwrap().sides[1].count, "0");
-    let mixed = inspect(&format!("{LEGACY}\n{EXAMPLES}")).unwrap();
-    assert_eq!(mixed.invalid, "1");
-    assert!(
-        mixed
-            .sides
-            .iter()
-            .all(|s| s.count == "1" && s.latest.is_some())
-    );
-    assert!(!mixed.dual_ready);
 }

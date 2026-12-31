@@ -8,17 +8,16 @@ use uuid::Uuid;
 
 use super::{
     Hub,
-    capture::{Capture, Source},
     gatt::{Connection, Subscription},
-    types::{Address, Arrival, Device, Fault, Feature, Operation, Phase, Result},
+    types::{Address, Arrival, Device, Fault, Operation, Phase, Result},
 };
-use crate::preview::{Observer, Signal};
+use crate::preview::Observer;
 use crate::{binding, serial::protocol::Receiver};
 
 #[cfg(test)]
 mod tests;
 
-// Callback traffic and operator marks share one bounded acceptance order.
+// Callback traffic and source commands share one bounded acceptance order.
 // Terminal errors use a separate signal so a full queue cannot hide a gap.
 const QUEUE_SIZE: usize = 1024;
 enum Input {
@@ -85,20 +84,21 @@ impl Control {
 
 struct Stream {
     id: Uuid,
-    feature: Feature,
     preview: Observer,
     receiver: Receiver,
-    sequence: u64,
 }
 
 impl Stream {
-    fn new(id: Uuid, feature: Feature) -> Self {
+    fn new(id: Uuid, epoch: Uuid, device: Uuid, hub: &Hub) -> Self {
+        let source = binding::Source::Ble {
+            connection_epoch: epoch,
+            source_id: device,
+            subscription_id: id,
+        };
         Self {
             id,
-            feature,
             preview: Observer::new(Instant::now()),
-            receiver: Receiver::ble(),
-            sequence: 0,
+            receiver: Receiver::live(&hub.bindings, source),
         }
     }
 }
@@ -110,7 +110,6 @@ pub(super) struct Worker {
     end: watch::Receiver<Option<Result<()>>>,
     stream: Option<Stream>,
     handler: Option<Subscription>,
-    capture: Option<Capture>,
 }
 
 impl Worker {
@@ -127,7 +126,6 @@ impl Worker {
                 end,
                 stream: None,
                 handler: None,
-                capture: None,
             },
         )
     }
@@ -162,26 +160,6 @@ impl Worker {
         };
         let result = self.listen(hub, &connection).await;
         self.rx.close();
-        if self.capture.is_some() {
-            // A transport fault interrupts the sample even if the queue still
-            // contains readable notifications. Preserve that accepted prefix.
-            let mut reason = result.err().unwrap_or(Fault::Disconnected);
-            if reason != Fault::Storage {
-                while let Ok(event) = self.rx.try_recv() {
-                    if let Input::Bytes {
-                        subscription,
-                        time,
-                        bytes,
-                    } = event
-                        && let Err(fault) = self.receive(subscription, time, bytes).await
-                    {
-                        reason = fault;
-                        break;
-                    }
-                }
-            }
-            let _ = self.finish_sample(hub, Arrival::now(), Some(reason)).await;
-        }
         if let Some(handler) = self.handler.take()
             && connection.connected()
         {
@@ -210,19 +188,16 @@ impl Worker {
                 _ = self.end.changed() => return self.reason(),
                 _ = health.tick() => if !connection.connected() { return Err(Fault::Disconnected); },
                 _ = tick.tick() => {
-                    if let Some(capture) = &mut self.capture { capture.flush().await?; }
                     if self.stream.is_some() { self.publish(hub); }
                 }
                 event = self.rx.recv() => match event.ok_or(Fault::Disconnected)? {
-                    Input::Bytes { subscription, time, bytes } => self.receive(subscription, time, bytes).await?,
+                    Input::Bytes { subscription, time, bytes } => self.receive(subscription, time, bytes)?,
                     Input::Operator { operation, time, reply } => {
                         let result = self.operate(hub, connection, operation, time).await;
                         self.publish(hub);
                         let _ = reply.send(result);
-                        match result {
-                            Err(Fault::Timeout | Fault::Disconnected | Fault::Unsubscribe) => return result,
-                            Err(Fault::Storage) if self.capture.is_some() => return result,
-                            _ => {}
+                        if let Err(Fault::Timeout | Fault::Disconnected | Fault::Unsubscribe) = result {
+                            return result;
                         }
                     }
                 }
@@ -234,26 +209,20 @@ impl Worker {
         let now = Instant::now();
         let preview = self.stream.as_ref().map(|s| s.preview.snapshot(now));
         let readings = self.stream.as_mut().map(|s| s.receiver.snapshot(now));
-        let recording = self.capture.as_ref().map(Capture::status);
         let _ = hub.update(self.epoch, |item| {
             item.preview = preview;
             item.readings = readings;
-            item.recording = recording;
         });
     }
 
-    async fn receive(&mut self, id: Uuid, time: Arrival, bytes: Result<Vec<u8>>) -> Result<()> {
+    fn receive(&mut self, id: Uuid, time: Arrival, bytes: Result<Vec<u8>>) -> Result<()> {
         let Some(stream) = self.stream.as_mut().filter(|s| s.id == id) else {
             // A late callback from an unsubscribed or replaced handler.
             return Ok(());
         };
         let bytes = bytes?;
-        stream.sequence += 1;
         stream.preview.notification(&bytes, time.at, time.wall);
         stream.receiver.receive(&bytes, time.at, time.wall, |_| {});
-        if let Some(capture) = &mut self.capture {
-            capture.notification(time, stream.sequence, &bytes).await?;
-        }
         Ok(())
     }
 
@@ -266,9 +235,6 @@ impl Worker {
 
     fn detach(&mut self, subscription: Uuid) -> Result<()> {
         self.current(subscription)?;
-        if self.capture.is_some() {
-            return Err(Fault::Busy);
-        }
         self.stream = None;
         Ok(())
     }
@@ -285,19 +251,17 @@ impl Worker {
                 if self.stream.is_some() {
                     return Err(Fault::Busy);
                 }
-                let feature = hub
-                    .update(self.epoch, |s| {
-                        let feature = s.features.iter().find(|f| f.id == feature_id).cloned();
-                        if feature.is_some() {
-                            s.phase = Phase::Subscribing;
-                            s.selected = Some(feature_id);
-                        }
-                        feature
-                    })?
-                    .ok_or(Fault::Stale)?;
+                let device = hub.update(self.epoch, |s| {
+                    if !s.features.iter().any(|f| f.id == feature_id) {
+                        return Err(Fault::Stale);
+                    }
+                    s.phase = Phase::Subscribing;
+                    s.selected = Some(feature_id);
+                    Ok(s.device.id)
+                })??;
                 let id = Uuid::new_v4();
                 let sender = self.control.clone();
-                let stream = Stream::new(id, feature);
+                let stream = Stream::new(id, self.epoch, device, hub);
                 let result = connection
                     .subscribe(feature_id, move |time, bytes| {
                         sender.notify(id, time, bytes)
@@ -330,29 +294,11 @@ impl Worker {
                 self.handler.take().ok_or(Fault::Stale)?.stop().await?;
                 hub.update(self.epoch, |s| {
                     s.phase = Phase::Ready;
-                    s.side = None;
                     s.selected = None;
                     s.subscription = None;
                     s.preview = None;
                 })
             }
-            operation => self.diagnostic(hub, operation, time).await,
-        }
-    }
-
-    async fn diagnostic(&mut self, hub: &Hub, operation: Operation, time: Arrival) -> Result<()> {
-        match operation {
-            Operation::SetSide {
-                side: Some(side), ..
-            } if !hub.bindings.trials.can_assign(side.foot()) => {
-                Err(Fault::Binding("仅可为中断脚重新核验原鞋垫。"))
-            }
-            Operation::SetSide { side: None, .. } | Operation::Start { .. }
-                if hub.bindings.trials.busy() =>
-            {
-                Err(Fault::Binding("正在记录试次，请先结束并保存。"))
-            }
-            Operation::Subscribe { .. } | Operation::Unsubscribe { .. } => Err(Fault::Stale),
             Operation::Preview {
                 subscription,
                 visible,
@@ -360,125 +306,14 @@ impl Worker {
                 self.current(subscription)?.preview.set_visible(visible);
                 Ok(())
             }
-            Operation::SetSide { subscription, side } => {
-                self.current(subscription)?;
-                if self.capture.is_some() {
-                    return Err(Fault::Busy);
-                }
-                hub.assign(self.epoch, side)?;
-                self.current(subscription)?.receiver.reset_checks();
-                Ok(())
-            }
-            Operation::Verify {
+            Operation::Configure {
                 subscription,
                 request,
-            } => {
-                if self.capture.is_some() {
-                    return Err(Fault::Busy);
-                }
-                let epoch = self.epoch;
-                let stream = self.current(subscription)?;
-                let source_id = hub.update(epoch, |s| {
-                    if s.phase != Phase::Subscribed
-                        || s.subscription != Some(subscription)
-                        || s.side.map(|v| v.foot()) != Some(request.side)
-                    {
-                        return Err(Fault::Stale);
-                    }
-                    Ok(s.device.id)
-                })??;
-                let source = binding::Source::Ble {
-                    connection_epoch: epoch,
-                    source_id,
-                    subscription_id: subscription,
-                };
-                stream
-                    .receiver
-                    .verify(&hub.bindings, source, request, time)
-                    .await
-                    .map_err(Fault::Binding)
-            }
-            Operation::Start {
-                subscription,
-                side,
-                hardware,
-                firmware,
-            } => {
-                if self.capture.is_some() {
-                    return Err(Fault::Busy);
-                }
-                let stream = self.current(subscription)?;
-                if stream.preview.signal(time.at) != Signal::Unverified {
-                    return Err(Fault::NoNotifications);
-                }
-                let feature = stream.feature.clone();
-                let device = hub.update(self.epoch, |s| {
-                    if s.phase != Phase::Subscribed || s.side != Some(side) {
-                        return Err(Fault::Stale);
-                    }
-                    s.saving = true;
-                    Ok(s.device.id)
-                })??;
-                let source = Source {
-                    host: hub.bindings.host,
-                    origin: hub.origin,
-                    device,
-                    epoch: self.epoch,
-                    subscription,
-                    feature,
-                    side,
-                };
-                let capture =
-                    Capture::begin(&hub.bindings.directory, source, &hardware, &firmware, time)
-                        .await;
-                hub.update(self.epoch, |s| {
-                    s.saving = false;
-                    s.recording = capture.as_ref().ok().map(Capture::status);
-                })?;
-                self.capture = Some(capture?);
-                Ok(())
-            }
-            Operation::Mark { sample_id, step } => {
-                if self
-                    .stream
-                    .as_ref()
-                    .is_none_or(|s| s.preview.signal(time.at) != Signal::Unverified)
-                {
-                    return Err(Fault::NoNotifications);
-                }
-                self.capture
-                    .as_mut()
-                    .ok_or(Fault::Stale)?
-                    .mark(sample_id, step, time)
-                    .await
-            }
-            Operation::Stop { sample_id } => {
-                if self
-                    .capture
-                    .as_ref()
-                    .is_none_or(|s| s.status().id != sample_id)
-                {
-                    return Err(Fault::Stale);
-                }
-                self.finish_sample(hub, time, None).await
-            }
+            } => self
+                .current(subscription)?
+                .receiver
+                .configure(request, time)
+                .map_err(Fault::Binding),
         }
-    }
-
-    async fn finish_sample(
-        &mut self,
-        hub: &Hub,
-        time: Arrival,
-        reason: Option<Fault>,
-    ) -> Result<()> {
-        let capture = self.capture.take().ok_or(Fault::Stale)?;
-        let _ = hub.update(self.epoch, |s| {
-            s.saving = true;
-            s.recording = None;
-        });
-        let receipt = capture.finish(time, reason).await;
-        let ok = receipt.verified;
-        hub.remember(receipt);
-        if ok { Ok(()) } else { Err(Fault::Verify) }
     }
 }

@@ -1,27 +1,27 @@
 import { errorMessage } from './native'
-import type { footStatus, VerifyAction } from './binding'
+import type { footStatus, FootAction } from './binding'
 import { serialAction } from './serial'
 import { useBleCommand } from './ble'
 
-export function useFootCommand(readonly = () => false) {
+export function useFootCommand() {
   const { send, operate, pending, problem } = useBleCommand()
-  async function verify(foot: ReturnType<typeof footStatus>, action: VerifyAction) {
+  async function configure(foot: ReturnType<typeof footStatus>, action: FootAction) {
     const { epoch, link, check, side } = foot
-    if (!epoch || !check || pending.value || readonly() || foot.sampling) return
+    if (!epoch || !check || pending.value || !check.receipt) return
     const request = { side: side.short, ticket: check.ticket, action }
     if (link?.subscription) {
-      await operate(epoch, { type: 'verify', subscription: link.subscription, request })
+      await operate(epoch, { type: 'configure', subscription: link.subscription, request })
       return
     }
     pending.value = true
     problem.value = ''
     try {
-      await serialAction({ type: 'verify', epoch, request })
+      await serialAction({ type: 'configure', epoch, request })
     } catch (e) {
       problem.value = errorMessage(e)
     } finally {
       pending.value = false
     }
   }
-  return { send, pending, problem, verify }
+  return { send, pending, problem, configure }
 }

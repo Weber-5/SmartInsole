@@ -9,7 +9,6 @@ const props = defineProps<{
 }>()
 function diagnostic(side: typeof sides[number]) {
   const foot = footStatus(side, props.serial, props.links)
-  if (foot.link?.recording) return '留样中'
   const hz = foot.reading?.frequencyHz
   return (hz == null ? '' : hz.toFixed(1) + ' Hz · ') + foot.status
 }

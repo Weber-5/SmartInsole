@@ -1,5 +1,5 @@
-//! Physical confirmation belongs to one live logical source. Neither changing
-//! tabs nor a WebView reload owns a binding. Dropping its stream releases it.
+//! One live source per physical side. A claim follows a valid tagged stream.
+//! A claim does not certify that the shoe or drawing has been physically checked.
 use std::{
     io::Write,
     path::PathBuf,
@@ -19,9 +19,9 @@ pub mod calibration;
 #[cfg(test)]
 mod tests;
 
-const STALE: &str = "核验状态已变化，请重新核对当前足侧和来源。";
-const BUSY: &str = "来源或足侧已被占用。请先解除原核验，串口与蓝牙不能混合绑定。";
-const STORAGE: &str = "核验结论未能保存，请检查留样目录和磁盘空间后重试。";
+const STALE: &str = "数据来源已变化，请重新连接后再试。";
+const BUSY: &str = "该脚已由其他设备接入。请断开重复来源，串口与蓝牙不能混用。";
+const STORAGE: &str = "校准结果未能保存，请检查目录和磁盘空间。";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,13 +34,9 @@ pub struct Request {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
-    Begin,
-    Point { channel: u8 },
-    Confirm,
     SetLayout { layout: Option<Layout> },
     Calibrate { kind: calibration::Kind },
     InvalidateCalibration,
-    Reset,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -163,23 +159,13 @@ impl Drop for Claim {
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub ticket: Uuid,
-    pub order: Vec<u8>,
-    pub drop_v: Option<[f64; 6]>,
-    pub verified: bool,
     pub receipt: Option<Uuid>,
     pub layout: Option<Layout>,
     pub calibration: calibration::Profile,
 }
 
-struct Presses {
-    unloaded: [f64; 6],
-    drop_v: [f64; 6],
-    order: Vec<u8>,
-}
-
 pub struct Check {
     ticket: Uuid,
-    presses: Option<Presses>,
     claim: Option<Claim>,
     layout: Option<Layout>,
     calibration: calibration::Station,
@@ -189,7 +175,6 @@ impl Default for Check {
     fn default() -> Self {
         Self {
             ticket: Uuid::new_v4(),
-            presses: None,
             claim: None,
             layout: None,
             calibration: calibration::Station::default(),
@@ -201,13 +186,6 @@ impl Check {
     pub fn view(&self) -> View {
         View {
             ticket: self.ticket,
-            order: self
-                .presses
-                .as_ref()
-                .map(|p| p.order.clone())
-                .unwrap_or_default(),
-            drop_v: self.presses.as_ref().map(|p| p.drop_v),
-            verified: self.claim.is_some(),
             receipt: self.claim.as_ref().map(|c| c.id),
             layout: self.layout,
             calibration: self.calibration.profile.clone(),
@@ -220,26 +198,33 @@ impl Check {
 
     pub fn interrupt(&mut self) {
         self.calibration
-            .invalidate("信号已中断，请重新核验足侧并校准。");
+            .invalidate("信号已中断，请重新连接并校准。");
         self.ticket = Uuid::new_v4();
         if let Some(claim) = &mut self.claim {
             claim.invalidated = true;
         }
         self.claim = None;
         self.layout = None;
-        self.presses = None;
     }
 
-    pub fn frame(&mut self, frame: Frame<'_>) {
-        if let Some(claim) = &self.claim {
-            self.calibration.receive(claim, frame.values, frame.time);
-            claim
-                .registry
-                .trials
-                .observe(claim.side, claim.id, self.ticket, frame);
-        } else {
-            self.observe(frame.values.fsr_v);
+    pub fn frame(
+        &mut self,
+        registry: &Bindings,
+        source: Source,
+        side: Side,
+        frame: Frame<'_>,
+    ) -> Result<(), &'static str> {
+        if self.claim.is_none() {
+            self.claim = Some(registry.claim(side, source)?);
+            self.layout = Some(Layout::Drawing273);
         }
+        let claim = self.claim.as_ref().ok_or(STALE)?;
+        if claim.source != source || claim.side != side {
+            return Err(STALE);
+        }
+        self.calibration.receive(claim, frame.values, frame.time);
+        registry.trials.observe(side, claim.id, self.ticket, frame);
+        Ok(())
     }
 
     pub fn finish_batch(&mut self, time: Arrival) {
@@ -248,107 +233,26 @@ impl Check {
         }
     }
 
-    fn observe(&mut self, volts: [f64; 6]) {
-        if self.claim.is_none()
-            && let Some(p) = &mut self.presses
-        {
-            for (i, v) in volts.into_iter().enumerate() {
-                let drop = p.unloaded[i] - v;
-                if drop.is_finite() && !p.order.contains(&(i as u8 + 1)) {
-                    p.drop_v[i] = p.drop_v[i].max(drop);
-                }
-            }
-        }
-    }
-
-    pub async fn apply(
+    pub fn configure(
         &mut self,
-        registry: &Bindings,
-        source: Source,
         request: Request,
         volts: [f64; 6],
         time: Arrival,
     ) -> Result<(), &'static str> {
-        if request.ticket != self.ticket {
-            return Err(STALE);
-        }
-        if let Some(claim) = &self.claim {
-            claim.registry.trials.prepare_change(claim.side, claim.id)?;
-        }
+        let claim = self
+            .claim
+            .as_ref()
+            .filter(|c| c.side == request.side && request.ticket == self.ticket)
+            .ok_or(STALE)?;
+        claim.registry.trials.prepare_change(claim.side, claim.id)?;
         match request.action {
-            Action::Begin if self.presses.is_none() => {
-                self.presses = Some(Presses {
-                    unloaded: volts,
-                    drop_v: [0.; 6],
-                    order: Vec::new(),
-                });
-            }
-            Action::Point { channel } if self.claim.is_none() && (1..=6).contains(&channel) => {
-                let p = self.presses.as_mut().ok_or(STALE)?;
-                if p.order.contains(&channel) {
-                    return Err(STALE);
-                }
-                if p.drop_v[usize::from(channel - 1)] <= 0. {
-                    return Err("该通道还没有相对空载的压降，请按压对应实物点并观察读数。");
-                }
-                p.order.push(channel);
-                // A single observation cannot count as multiple manual presses.
-                // Keep the confirmed peaks. Other channels need fresh input.
-                for (i, drop) in p.drop_v.iter_mut().enumerate() {
-                    if !p.order.contains(&(i as u8 + 1)) {
-                        *drop = 0.;
-                    }
-                }
-            }
-            Action::Confirm if self.claim.is_none() => {
-                let p = self
-                    .presses
-                    .as_ref()
-                    .filter(|p| p.order.len() == 6)
-                    .ok_or(STALE)?;
-                let claim = registry.claim(request.side, source)?;
-                let id = claim.id;
-                let record = serde_json::json!({
-                    "schema":"smartsole.binding.v1", "appVersion":env!("CARGO_PKG_VERSION"),
-                    "id":id, "hostSession":registry.host, "source":source, "side":request.side,
-                    "wireLabel":request.side.wire(), "confirmedChannels":p.order,
-                    "confirmedUnixMs":time.unix_ms(),
-                });
-                let root = registry.directory.clone();
-                tokio::task::spawn_blocking(move || {
-                    persist(root, format!("T06-{id}.json"), record)
-                })
-                .await
-                .map_err(|_| STORAGE)??;
-                self.claim = Some(claim);
-                // Channel verification alone does not confirm this pair's dimensions.
-                self.layout = Some(Layout::Drawing273);
-            }
-            Action::SetLayout { layout } => {
-                self.claim
-                    .as_ref()
-                    .filter(|c| c.source == source && c.side == request.side)
-                    .ok_or("请先完成本脚的六点核验并保存。")?;
-                self.layout = layout;
-            }
-            Action::Calibrate { kind } => {
-                self.claim
-                    .as_ref()
-                    .filter(|c| c.source == source && c.side == request.side)
-                    .ok_or("请先完成本脚的六点核验并保存。")?;
-                let unloaded = self.presses.as_ref().ok_or(STALE)?.unloaded;
-                self.calibration.begin(kind, time, unloaded)?;
-            }
-            Action::InvalidateCalibration if self.claim.is_some() => {
+            Action::SetLayout { layout } => self.layout = layout,
+            Action::Calibrate { kind } => self.calibration.begin(kind, time, volts)?,
+            Action::InvalidateCalibration => {
                 self.layout = None;
                 self.calibration
                     .invalidate("设备已移位，请在新位置重新校准。");
             }
-            Action::Reset => {
-                *self = Self::default();
-                return Ok(());
-            }
-            _ => return Err(STALE),
         }
         self.ticket = Uuid::new_v4();
         Ok(())

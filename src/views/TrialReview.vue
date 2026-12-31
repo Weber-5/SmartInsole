@@ -130,7 +130,7 @@ async function openFolder(id: string) {
         <p class="hint"><strong :class="i ? 'right' : 'left'">{{ footName(device.side) }} {{ page.counts[i] }} 帧</strong>
           <template v-if="page.footMs"> · 有效 {{ (page.footMs[i]! / 1000).toFixed(3) }} s</template>
           · {{ device.endpoint.port || 'BLE' }} · 代次 {{ device.source.connectionEpoch.slice(0, 8) }}
-          · 原始标签 {{ device.wireLabel }} · 足侧核验 {{ device.binding.slice(0, 8) }}
+          · 原始标签 {{ device.wireLabel }} · 来源编号 {{ device.binding.slice(0, 8) }}
           <template v-if="device.endpoint.config"> · {{ device.endpoint.config.baudRate }} bit/s</template>
           <template v-if="device.source.transport === 'BLE'"> · 订阅 {{ device.source.subscriptionId.slice(0, 8) }}</template>
           · {{ device.drawingLayout ? '273 mm 图纸暂用' : device.layout ? '273 mm 实物已核对' : '点位未核对' }}

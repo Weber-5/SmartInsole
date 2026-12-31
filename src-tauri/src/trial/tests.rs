@@ -54,13 +54,8 @@ fn feed(receiver: &mut Receiver, data: &[u8]) {
     receiver.receive(data, t.at, t.wall, |_| {});
 }
 
-async fn verified(root: &Path, ble: bool, side: Side) -> (Receiver, Bindings, Source) {
+fn connected(root: &Path, ble: bool, side: Side) -> (Receiver, Bindings, Source) {
     let registry = Bindings::new(root.join("diagnostics"), Uuid::new_v4());
-    let mut receiver = if ble {
-        Receiver::ble()
-    } else {
-        Receiver::default()
-    };
     let source = if ble {
         Source::Ble {
             connection_epoch: Uuid::new_v4(),
@@ -72,41 +67,13 @@ async fn verified(root: &Path, ble: bool, side: Side) -> (Receiver, Bindings, So
             connection_epoch: Uuid::new_v4(),
         }
     };
-    confirm(&mut receiver, &registry, source, side).await;
+    let mut receiver = Receiver::live(&registry, source);
+    feed(&mut receiver, if side == Side::L { LEFT } else { RIGHT });
     (receiver, registry, source)
 }
 
-async fn confirm(receiver: &mut Receiver, registry: &Bindings, source: Source, side: Side) {
-    let wire = if side == Side::L { 'R' } else { 'L' };
-    let mut actions = vec![binding::Action::Begin];
-    actions.extend(
-        (1..=6)
-            .rev()
-            .map(|channel| binding::Action::Point { channel }),
-    );
-    actions.push(binding::Action::Confirm);
-    for action in actions {
-        let v = if matches!(action, binding::Action::Point { .. }) {
-            1
-        } else {
-            3
-        };
-        feed(
-            receiver,
-            format!("{wire},0.000000,0.000000,1.000000,0.000000,0.000000,0.000000,{v}.000000,{v}.000000,{v}.000000,{v}.000000,{v}.000000,{v}.000000,4.49\r\n").as_bytes(),
-        );
-        let t = Arrival::now();
-        let request = binding::Request {
-            side,
-            ticket: receiver.snapshot(t.at).sides[side.index()].check.ticket,
-            action,
-        };
-        receiver.verify(registry, source, request, t).await.unwrap();
-    }
-}
-
 pub(super) async fn ready(root: &Path, ble: bool) -> (Receiver, Arc<Recorder>, Recording) {
-    let (mut receiver, registry, source) = verified(root, ble, Side::R).await;
+    let (mut receiver, registry, source) = connected(root, ble, Side::R);
     feed(&mut receiver, RIGHT);
     let view = receiver.snapshot(Instant::now());
     let device = Device::from_reading(&view.sides[1], source, json!({"port":"unit"})).unwrap();
@@ -234,9 +201,8 @@ async fn selected_foot_only_round_trips_raw_rows_same_time_and_first_commit_boun
 }
 
 async fn serial_pair(root: &Path) -> (Receiver, Bindings, Source, Recording) {
-    let (mut rx, registry, source) = verified(root, false, Side::R).await;
-    confirm(&mut rx, &registry, source, Side::L).await;
-    feed(&mut rx, &[LEFT, RIGHT].concat());
+    let (mut rx, registry, source) = connected(root, false, Side::R);
+    feed(&mut rx, LEFT);
     let view = rx.snapshot(Instant::now());
     assert!(view.dual_ready);
     let devices = std::array::from_fn(|i| {
@@ -348,7 +314,7 @@ async fn two_serial_feet_keep_every_unequal_rate_observation_and_shared_timestam
 #[tokio::test]
 async fn dual_stop_before_second_first_frame_never_reports_a_complete_pair() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rx, registry, source, record) = serial_pair(dir.path()).await;
+    let (mut rx, registry, _, record) = serial_pair(dir.path()).await;
     let id = record.id;
     let recorder = &registry.trials;
     let mut uncalibrated = record.draft.clone();
@@ -378,10 +344,7 @@ async fn dual_stop_before_second_first_frame_never_reports_a_complete_pair() {
             layout: Some(binding::Layout::Sole273),
         },
     };
-    assert_eq!(
-        rx.verify(&registry, source, change, Arrival::now()).await,
-        Err(BUSY)
-    );
+    assert_eq!(rx.configure(change, Arrival::now()), Err(BUSY));
     feed(&mut rx, &RIGHT.repeat(2));
     recorder.stop(id).unwrap();
     let p = wait_for(recorder, Phase::Incomplete).await;
@@ -397,9 +360,9 @@ async fn dual_stop_before_second_first_frame_never_reports_a_complete_pair() {
 }
 
 #[tokio::test]
-async fn serial_silence_and_reverification_alone_cannot_resume_the_interrupted_side() {
+async fn serial_silence_and_new_data_alone_cannot_resume_the_interrupted_side() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rx, registry, source, record) = serial_pair(dir.path()).await;
+    let (mut rx, registry, _, record) = serial_pair(dir.path()).await;
     let recorder = &registry.trials;
     let id = record.id;
     let original = record.devices[1].as_ref().unwrap().binding;
@@ -416,9 +379,8 @@ async fn serial_silence_and_reverification_alone_cannot_resume_the_interrupted_s
         n += 1;
     }
     let view = rx.snapshot(Instant::now());
-    assert!(!view.sides[1].check.verified);
-    assert!(view.sides[0].check.verified);
-    confirm(&mut rx, &registry, source, Side::R).await;
+    assert!(view.sides[1].check.receipt.is_none());
+    assert!(view.sides[0].check.receipt.is_some());
     feed(&mut rx, &[RIGHT, LEFT, RIGHT].concat());
     assert_ne!(
         rx.snapshot(Instant::now()).sides[1].check.receipt,
@@ -486,14 +448,14 @@ async fn preview_reads_and_hiding_preserve_independent_pressure_sequences() {
 #[tokio::test]
 async fn two_ble_clocks_are_independent_and_losing_one_keeps_the_other_writing() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut left, registry, a) = verified(dir.path(), true, Side::L).await;
-    let mut right = Receiver::ble();
+    let (mut left, registry, a) = connected(dir.path(), true, Side::L);
     let b = Source::Ble {
         connection_epoch: Uuid::new_v4(),
         subscription_id: Uuid::new_v4(),
         source_id: Uuid::new_v4(),
     };
-    confirm(&mut right, &registry, b, Side::R).await;
+    let mut right = Receiver::live(&registry, b);
+    feed(&mut right, RIGHT);
     feed(&mut left, LEFT);
     feed(&mut right, RIGHT);
     let now = Instant::now();
@@ -559,9 +521,9 @@ async fn two_ble_clocks_are_independent_and_losing_one_keeps_the_other_writing()
 }
 
 #[tokio::test]
-async fn confirmed_layout_only_follows_the_verified_foot_until_reset() {
+async fn confirmed_layout_expires_with_the_source() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rx, registry, source) = verified(dir.path(), false, Side::L).await;
+    let (mut rx, registry, source) = connected(dir.path(), false, Side::L);
     feed(&mut rx, LEFT);
     let before = rx.snapshot(Instant::now()).sides[0].check.clone();
     assert_eq!(json!(before.layout), "sole273-v1-drawing");
@@ -573,9 +535,7 @@ async fn confirmed_layout_only_follows_the_verified_foot_until_reset() {
             layout: Some(layout),
         },
     };
-    rx.verify(&registry, source, select, Arrival::now())
-        .await
-        .unwrap();
+    rx.configure(select, Arrival::now()).unwrap();
     assert!(registry.trials.traces(0)["feet"][0].is_null());
     feed(&mut rx, LEFT);
     let view = rx.snapshot(Instant::now());
@@ -593,17 +553,16 @@ async fn confirmed_layout_only_follows_the_verified_foot_until_reset() {
     assert_eq!(snapshot["id"], json!(layout));
     assert_eq!(snapshot["lengthMm"], 273);
     assert_eq!(snapshot["pointsMm"]["L"].as_array().unwrap().len(), 6);
-    let reset = binding::Request {
-        side: Side::L,
-        ticket: check.ticket,
-        action: binding::Action::Reset,
-    };
-    rx.verify(&registry, source, reset, Arrival::now())
-        .await
-        .unwrap();
-    assert!(rx.snapshot(Instant::now()).sides[0].check.layout.is_none());
+    drop(rx);
     assert!(registry.trials.traces(0)["feet"][0].is_null());
-    confirm(&mut rx, &registry, source, Side::L).await;
+    let mut rx = Receiver::live(
+        &registry,
+        Source::Serial {
+            connection_epoch: Uuid::new_v4(),
+        },
+    );
+    assert!(rx.snapshot(Instant::now()).sides[0].check.layout.is_none());
+    feed(&mut rx, LEFT);
     assert_eq!(
         json!(rx.snapshot(Instant::now()).sides[0].check.layout),
         "sole273-v1-drawing"
@@ -626,9 +585,7 @@ async fn temporary_drawing_and_channels_only_are_separate_from_physical_confirma
         ticket: previous.ticket,
         action: binding::Action::SetLayout { layout: None },
     };
-    rx.verify(&registry, source, skip, Arrival::now())
-        .await
-        .unwrap();
+    rx.configure(skip, Arrival::now()).unwrap();
     feed(&mut rx, LEFT);
     let view = rx.snapshot(Instant::now());
     assert!(view.sides[0].check.layout.is_none());
@@ -656,9 +613,7 @@ async fn temporary_drawing_and_channels_only_are_separate_from_physical_confirma
         "side":"L","ticket":ticket,"action":{"type":"setLayout","layout":"sole273-v1-drawing"}
     }))
     .unwrap();
-    rx.verify(&registry, source, restore, Arrival::now())
-        .await
-        .unwrap();
+    rx.configure(restore, Arrival::now()).unwrap();
     assert_eq!(
         json!(rx.snapshot(Instant::now()).sides[0].check.layout),
         "sole273-v1-drawing"
@@ -677,7 +632,7 @@ async fn temporary_drawing_and_channels_only_are_separate_from_physical_confirma
 async fn both_references_are_pinned_but_left_foot_observations_remain_original() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (mut rx, registry, source) = verified(root, false, Side::L).await;
+    let (mut rx, registry, source) = connected(root, false, Side::L);
     for kind in [Kind::Pressure, Kind::Imu] {
         feed(&mut rx, LEFT);
         let t = Arrival::now();
@@ -686,7 +641,7 @@ async fn both_references_are_pinned_but_left_foot_observations_remain_original()
             ticket: rx.snapshot(t.at).sides[0].check.ticket,
             action: binding::Action::Calibrate { kind },
         };
-        rx.verify(&registry, source, request, t).await.unwrap();
+        rx.configure(request, t).unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             tokio::time::sleep(Duration::from_millis(65)).await;
@@ -734,10 +689,7 @@ async fn both_references_are_pinned_but_left_foot_observations_remain_original()
         ticket: view.sides[0].check.ticket,
         action: binding::Action::InvalidateCalibration,
     };
-    assert_eq!(
-        rx.verify(&registry, source, reset, Arrival::now()).await,
-        Err(BUSY)
-    );
+    assert_eq!(rx.configure(reset, Arrival::now()), Err(BUSY));
     feed(&mut rx, RIGHT);
     feed(&mut rx, LEFT);
     wait_for(recorder, Phase::Recording).await;
@@ -1065,7 +1017,7 @@ fn ninety_seconds_subtracts_unions_not_double_counted_gaps() {
 #[tokio::test]
 async fn serial_conflict_excludes_damaged_and_diagnostic_rows_until_explicit_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rx, registry, source, record) = serial_pair(dir.path()).await;
+    let (mut rx, registry, _, record) = serial_pair(dir.path()).await;
     let recorder = &registry.trials;
     let id = record.id;
     let stale = record.devices[1].clone().unwrap();
@@ -1088,26 +1040,18 @@ async fn serial_conflict_excludes_damaged_and_diagnostic_rows_until_explicit_rec
     let request = binding::Request {
         side: Side::R,
         ticket: right.check.ticket,
-        action: binding::Action::Begin,
+        action: binding::Action::SetLayout { layout: None },
     };
-    assert!(
-        rx.verify(&registry, source, request, Arrival::now())
-            .await
-            .is_err()
-    );
+    assert!(rx.configure(request, Arrival::now()).is_err());
     drop(rx);
 
     let source = Source::Serial {
         connection_epoch: Uuid::new_v4(),
     };
-    let mut rx = Receiver::default();
-    feed(&mut rx, &pair);
+    let mut rx = Receiver::live(&registry, source);
     assert!(!rx.snapshot(Instant::now()).dual_ready);
-    assert!(recorder.restore(id, stale.pin(), stale).is_err());
-    for side in [Side::R, Side::L] {
-        confirm(&mut rx, &registry, source, side).await;
-    }
     feed(&mut rx, &pair);
+    assert!(recorder.restore(id, stale.pin(), stale).is_err());
     let ready = rx.snapshot(Instant::now());
     assert!(ready.dual_ready);
     assert_eq!(
@@ -1132,14 +1076,18 @@ async fn serial_conflict_excludes_damaged_and_diagnostic_rows_until_explicit_rec
 #[tokio::test]
 async fn both_lost_require_explicit_recovery_verified_against_original_device() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut rx, registry, source, record) = serial_pair(dir.path()).await;
+    let (mut rx, registry, _, record) = serial_pair(dir.path()).await;
     let recorder = &registry.trials;
     let id = record.id;
     let stale = record.devices[1].clone().unwrap();
     recorder.start(Uuid::new_v4(), record).unwrap();
     feed(&mut rx, &[LEFT, RIGHT].concat());
     wait_for(recorder, Phase::Recording).await;
-    rx.reset_checks();
+    drop(rx);
+    let source = Source::Serial {
+        connection_epoch: Uuid::new_v4(),
+    };
+    let mut rx = Receiver::live(&registry, source);
     let p = wait_for(recorder, Phase::Interrupted).await;
     assert_eq!(p.lost, [true, true]);
     assert!(
@@ -1149,7 +1097,6 @@ async fn both_lost_require_explicit_recovery_verified_against_original_device() 
     );
     assert!(recorder.restore(id, stale.pin(), stale).is_err());
     for side in [Side::R, Side::L] {
-        confirm(&mut rx, &registry, source, side).await;
         feed(&mut rx, &[LEFT, RIGHT].concat());
         let view = rx.snapshot(Instant::now());
         let foot = &view.sides[side.index()];

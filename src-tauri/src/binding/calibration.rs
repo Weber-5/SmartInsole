@@ -1,4 +1,4 @@
-//! References live only as long as the verified physical binding. Saving an
+//! References live only as long as the live source. Saving an
 //! audit record never restores a reference into a new connection.
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ const WINDOW: Duration = Duration::from_secs(2);
 const MAX_GAP: Duration = Duration::from_millis(500);
 const LOST: &str = "有效帧中断，请检查接收频率与连接后重试。";
 const MOVING: &str = "未保持静止，请将鞋垫平放后重试。";
-const LOADED: &str = "电压波动或低于核验时的空载值，请移开双脚后重试。";
+const LOADED: &str = "电压不稳定或低于归零开始值，请移开双脚后重试。";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -89,7 +89,7 @@ impl Profile {
 struct Window {
     kind: Kind,
     started: Arrival,
-    unloaded: [f64; 6],
+    initial_volts: [f64; 6],
     first: Option<Arrival>,
     last: Instant,
     frames: Vec<Measurements>,
@@ -159,7 +159,7 @@ impl Window {
                 if span_v.iter().any(|&v| v > 0.08)
                     || baseline_v
                         .iter()
-                        .zip(self.unloaded)
+                        .zip(self.initial_volts)
                         .any(|(&v, rest)| rest - v > 0.10)
                 {
                     return Err(LOADED);
@@ -215,7 +215,7 @@ impl Station {
         &mut self,
         kind: Kind,
         time: Arrival,
-        unloaded: [f64; 6],
+        initial_volts: [f64; 6],
     ) -> Result<(), &'static str> {
         if self.window.is_some() || self.saving.is_some() {
             return Err("本脚正在校准或保存，请稍候。");
@@ -224,7 +224,7 @@ impl Station {
         self.window = Some(Window {
             kind,
             started: time,
-            unloaded,
+            initial_volts,
             first: None,
             last: time.at,
             frames: Vec::new(),

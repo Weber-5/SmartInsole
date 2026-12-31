@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { FolderOpen, Monitor, Moon, Sun, X } from '@lucide/vue'
 import { errorMessage, saveSettings, type Settings, type Snapshot } from '../native'
 import { defaults, settingsProblem } from '../preferences'
-import { bits, configText, flow, listPorts, parity, stop, type Port, type SerialStatus } from '../serial'
-import type { Overview } from '../ble'
 import { chooseDefault } from '../trial'
 
 const props = defineProps<{
-  snapshot: Snapshot; recording: boolean; serial: SerialStatus | null | undefined; ble: Overview | undefined
+  snapshot: Snapshot; recording: boolean
 }>()
 const emit = defineEmits<{ saved: [settings: Settings] }>()
 const options = [
@@ -16,7 +14,7 @@ const options = [
   { value: 'dark', name: '深色', icon: Moon },
   { value: 'system', name: '跟随系统', icon: Monitor },
 ] as const
-const tabs = ['显示与外观', '连接与采集', '保存与导出', '操作帮助']
+const tabs = ['显示与外观', '保存与导出', '操作帮助']
 const tab = ref(0)
 const dialog = ref<HTMLDialogElement>()
 const draft = ref<Settings>({ appearance: 'system', experiment: defaults(), directory: null })
@@ -24,18 +22,11 @@ const prefs = computed(() => draft.value.experiment)
 const invalid = computed(() => settingsProblem(prefs.value))
 const pending = ref(false)
 const problem = ref('')
-const ports = ref<Port[]>([])
 const token = ref<string | null>(null)
 const space = ref<number>()
 const division = computed({
   get: () => !prefs.value.division ? 'none' : 'minutes' in prefs.value.division ? 'minutes' : 'mib',
   set: (v: string) => { prefs.value.division = v === 'none' ? null : v === 'minutes' ? { minutes: 60 } : { mib: 512 } },
-})
-const readings = computed(() => prefs.value.transport === 'serial' ? props.serial?.readings?.sides
-  : props.ble?.links.flatMap((l) => l.readings?.sides.filter((s) => s.count !== '0') ?? []))
-
-watch([() => prefs.value.transport, () => prefs.value.port], () => {
-  if (!prefs.value.port || prefs.value.transport !== 'serial') prefs.value.autoReconnect = false
 })
 function open() {
   tab.value = 0
@@ -44,13 +35,6 @@ function open() {
   token.value = null
   space.value = undefined
   dialog.value?.showModal()
-}
-async function refresh() {
-  try {
-    ports.value = await listPorts()
-  } catch (e) {
-    problem.value = errorMessage(e)
-  }
 }
 function reset() {
   draft.value = { appearance: 'system', experiment: defaults(), directory: null }
@@ -105,7 +89,7 @@ defineExpose({ open })
       </header>
       <div class="segments" role="group" aria-label="设置分类">
         <button v-for="(name, i) in tabs" :key="name" type="button" :aria-pressed="tab === i"
-          @click="tab = i; if (i === 1) refresh()">{{ name }}</button>
+          @click="tab = i">{{ name }}</button>
       </div>
       <fieldset v-if="tab === 0" :disabled="pending">
         <legend>外观</legend>
@@ -131,39 +115,6 @@ defineExpose({ open })
         <p class="hint">保存后立即应用。时间窗和刷新间隔只影响实时曲线。原始电压始终按 V 保存和导出。</p>
       </fieldset>
       <fieldset v-else-if="tab === 1" :disabled="pending">
-        <legend>下一次连接</legend>
-        <div class="grid">
-          <label>首选连接<select v-model="prefs.transport">
-            <option value="serial">串口</option><option value="ble">蓝牙</option>
-          </select></label>
-          <label v-if="prefs.transport === 'serial'">默认串口<select v-model="prefs.port">
-            <option :value="null">每次选择</option>
-            <option v-if="prefs.port && !ports.some((p) => p.name === prefs.port?.name && p.description === prefs.port?.description)"
-              :value="prefs.port">{{ prefs.port.name }} · 当前不可用</option>
-            <option v-for="p in ports" :key="p.name" :value="p">{{ p.name }} · {{ p.description }}</option>
-          </select></label>
-          <template v-if="prefs.transport === 'serial'">
-            <label>默认波特率 (bit/s)<input v-model.number="prefs.serial.baudRate" type="number" min="1" max="4294967295" /></label>
-            <label>数据位<select v-model="prefs.serial.dataBits"><option v-for="(v, k) in bits" :key="k" :value="k">{{ v }}</option></select></label>
-            <label>校验<select v-model="prefs.serial.parity"><option v-for="(v, k) in parity" :key="k" :value="k">{{ v }}</option></select></label>
-            <label>停止位<select v-model="prefs.serial.stopBits"><option v-for="(v, k) in stop" :key="k" :value="k">{{ v }}</option></select></label>
-            <label>流控<select v-model="prefs.serial.flowControl"><option v-for="(v, k) in flow" :key="k" :value="k">{{ v }}</option></select></label>
-            <label class="inline"><input type="checkbox" v-model="prefs.autoReconnect" :disabled="!prefs.port" />意外掉线后重连一次</label>
-          </template>
-        </div>
-        <template v-if="prefs.transport === 'serial'">
-          <p class="hint">只尝试原端口与同一设备说明。重连进入预览，需重新核验。当前串口参数保持原样。</p>
-          <p class="hint">实际参数　{{ serial?.actual ? configText(serial.actual) : '尚未连接' }}</p>
-          <p class="hint">采样设置需在设备管理单脚核对。期望 {{ serial?.rate?.requestedHz ?? '未知' }} Hz · 设备确认 {{ serial?.rate?.confirmedHz ?? '未知' }} Hz</p>
-        </template>
-        <p v-else class="hint">蓝牙需逐脚选择设备与通知订阅，无法仅凭广播名安全重连。当前协议没有可核验的蓝牙调频入口。</p>
-        <p class="hint">实收频率　
-          <span v-for="(r, i) in readings" :key="i">{{ r.wireLabel === 'L' ? '右脚' : '左脚' }}
-            {{ r.frequencyHz == null || r.interrupted ? '未知' : r.frequencyHz.toFixed(1) + ' Hz' }}　</span>
-          <span v-if="!readings?.length">未接收</span>
-        </p>
-      </fieldset>
-      <fieldset v-else-if="tab === 2" :disabled="pending">
         <legend>默认试次位置</legend>
         <div class="row">
           <span class="path">{{ draft.directory ?? '应用数据目录下的 trials' }}</span>
@@ -194,8 +145,8 @@ defineExpose({ open })
         </details>
       </fieldset>
       <section v-else aria-label="操作帮助">
-        <h3>连接与核验</h3>
-        <p>在设备管理选择串口或蓝牙，确认原始数据持续更新。串口不出现时检查驱动和占用。逐脚按实物从鞋尖 P6 到鞋跟 P1 核验。蓝牙需分别订阅。</p>
+        <h3>连接设备</h3>
+        <p>在设备管理选择串口或蓝牙。串口连接主机后再给鞋垫上电，蓝牙需逐台订阅通知。本批右脚发 L、左脚发 R。设置采样频率时只给目标鞋垫供电，重连串口后发送。</p>
         <h3>空载归零与静止校准</h3>
         <p>平放鞋垫，逐脚归零和校准 IMU。出现移动提示后放稳再试。未校准时可明确选择只记录原始数据。</p>
         <h3>采集与保存</h3>

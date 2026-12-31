@@ -8,11 +8,11 @@ import SoleDiagram from './SoleDiagram.vue'
 
 const props = defineProps<{ feet: Foot[]; blocked: boolean }>()
 const dialog = ref<HTMLDialogElement>()
-const { verify, pending, problem } = useFootCommand(() => props.blocked)
+const { configure, pending, problem } = useFootCommand()
 
 function locked(f: Foot) {
-  return props.blocked || pending.value || !f.check?.verified || !f.reading?.latest ||
-    f.reading.interrupted || f.sampling || calibrating(f.check.calibration)
+  return props.blocked || pending.value || !f.check?.receipt || !f.reading?.latest ||
+    f.reading.interrupted || calibrating(f.check.calibration)
 }
 
 function open() {
@@ -29,7 +29,7 @@ defineExpose({ open })
       <button class="icon-button" aria-label="关闭点位核对" :disabled="pending" @click="dialog?.close()"><X /></button>
     </header>
     <p>参考图 · 长 {{ sole.lengthMm }} mm，最宽 {{ sole.widthMm }} mm，感应点直径 {{ sole.diameterMm }} mm</p>
-    <p class="hint">六点核验后默认按原图纸预览。足尖朝上，从鞋尖 P6 到鞋跟 P1，逐脚核对。仅在尺寸、方向和位置都相符时确认。</p>
+    <p class="hint">足尖朝上，从鞋尖 P6 到鞋跟 P1，逐脚核对。仅在尺寸、方向和位置都相符时确认。</p>
     <div class="pair">
       <section v-for="f in feet" :key="f.side.id" :aria-label="f.side.label + '参考布局'">
         <h3 :class="f.side.id">{{ f.side.label }} {{ f.side.short }}</h3>
@@ -38,13 +38,13 @@ defineExpose({ open })
         </div>
         <p v-if="f.check?.layout === drawing273" class="warning">图纸暂用 · 实物未核对</p>
         <p v-else-if="f.check?.layout" class="inline"><Check />实物已核对</p>
-        <p v-else class="hint">{{ f.check?.verified ? '未核对 · 仅通道' : '请先完成本脚六点核验' }}</p>
+        <p v-else class="hint">{{ f.check?.receipt ? '未核对 · 仅通道' : '等待有效数据' }}</p>
         <button class="secondary" :disabled="locked(f)"
-          @click="verify(f, { type: 'setLayout', layout: f.check?.layout === sole.id ? null : 'sole273-v1' })">
+          @click="configure(f, { type: 'setLayout', layout: f.check?.layout === sole.id ? null : 'sole273-v1' })">
           {{ f.check?.layout === sole.id ? '撤销' + f.side.label + '点位' : '确认' + f.side.label + '与图一致' }}
         </button>
-        <button v-if="f.check?.verified && f.check.layout !== sole.id" class="link" :disabled="locked(f)"
-          @click="verify(f, { type: 'setLayout', layout: f.check.layout ? null : drawing273 })">
+        <button v-if="f.check?.receipt && f.check.layout !== sole.id" class="link" :disabled="locked(f)"
+          @click="configure(f, { type: 'setLayout', layout: f.check.layout ? null : drawing273 })">
           {{ f.check.layout ? '仅显示通道' : '恢复图纸预览' }}
         </button>
       </section>

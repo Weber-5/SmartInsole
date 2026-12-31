@@ -27,7 +27,7 @@ let priorOptions = preferences.value
 function current(side: typeof sides[number]) {
   const serial = footStatus(side, props.serial)
   const bluetooth = footStatus(side, null, props.ble?.links)
-  if (bluetooth.check?.verified || !serial.epoch) return bluetooth.link ? bluetooth : serial
+  if (bluetooth.check?.receipt || !serial.epoch) return bluetooth.link ? bluetooth : serial
   return serial
 }
 const selected = computed(() => sides.filter((s) => fields.side === 'both' || fields.side === s.short).map(current))
@@ -44,8 +44,8 @@ const payload = computed<TrialDraft | undefined>(() => {
 const signature = computed(() => JSON.stringify(payload.value))
 const locked = computed(() => starting.value || checking.value)
 const canStart = computed(() => !locked.value && !props.blocked && !!reviewed.value && reviewed.value === signature.value
-  && selected.value.every((f) => f.check?.verified && f.reading?.latest && !f.reading.interrupted
-    && !f.sampling && !calibrating(f.check.calibration)) && (fields.rawOnly || ready.value))
+  && selected.value.every((f) => f.check?.receipt && f.reading?.latest && !f.reading.interrupted
+    && !calibrating(f.check.calibration)) && (fields.rawOnly || ready.value))
 
 function clearCheck() {
   reviewed.value = ''
@@ -84,7 +84,7 @@ async function open(previous?: TrialIdentity, repeatId?: string, resume = false)
   if (!resume || priorOptions !== preferences.value) directory.value = undefined
   priorOptions = preferences.value
   if (!resume) {
-    const left = current(sides[0]).check?.verified && !current(sides[1]).check?.verified
+    const left = current(sides[0]).check?.receipt && !current(sides[1]).check?.receipt
     fields.subject = previous?.subject ?? ''
     fields.number = previous?.number ?? '01'
     fields.activity = previous?.activity ?? '平地步行'
@@ -213,8 +213,7 @@ defineExpose({ open })
             <span>{{ f.reading?.frequencyHz == null ? '—' : f.reading.frequencyHz.toFixed(1) + ' Hz' }}</span>
           </div>
           <p v-if="f.conflict" class="warning">{{ f.conflict }}</p>
-          <p v-else-if="f.sampling" class="warning">请先停止诊断留样。</p>
-          <p v-else-if="!f.check?.verified" class="hint">先在设备管理完成{{ f.side.label }}的六点核验。</p>
+          <p v-else-if="!f.check?.receipt" class="hint">等待{{ f.side.label }}数据</p>
           <p v-else class="hint">
             压力归零 {{ f.check.calibration.pressure.state === 'ready' ? '已完成' : '未完成' }} ·
             IMU 校准 {{ f.check.calibration.imu.state === 'ready' ? '已完成' : '未完成' }} ·
