@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 export const repository = 'Weber-5/SmartInsole'
 export const manual = [4, 19, 22, 31]
-// Reviewed T01–T31. Compare with live native edges before choosing any work.
+// Archived baseline. An empty repository is never a completed or test-approved plan.
 export const dependencies = [
   [],
   [1],
@@ -109,6 +109,10 @@ export function signedOff(n, review) {
 
 // Check every reached manual gate, even if another branch could technically start.
 export function decide(issues, target, review = () => undefined) {
+  if (Array.isArray(issues) && issues.length === 0) {
+    assert(target === undefined, '仓库没有活动 Issue，不能领取指定任务')
+    return { status: 'NO_PLAN', available: [], reason: '当前没有活动 Issue 计划，不代表旧计划已完成或实测通过。' }
+  }
   const indexed = new Map(issues.map((i) => [i.number, i]))
   const graph = dependencies.map((required, index) => {
     const n = index + 1

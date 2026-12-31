@@ -29,7 +29,7 @@ test('唯一初始入口为 1，5 不能绕过 4', () => {
   assert.deepEqual(decide(issues()).available, [1])
   assert.equal(decide(issues(), 5).status, 'STOP')
 })
-test('蓝牙留样后全局停等，不能改领 17', () => {
+test('历史计划的人工节点阻止改领其他任务', () => {
   const result = decide(issues(3), 17)
   assert.equal(result.status, 'STOP')
   assert.equal(result.number, 4)
@@ -76,4 +76,12 @@ test('全部人工节点必须逐一放行，每个关卡都阻止跳票', () =>
     assert.equal(stop.number, id)
   }
   assert.equal(decide(issues(31), undefined, receipt).status, 'COMPLETE')
+})
+
+test('已删除的旧计划不能成为开发授权或实测结论', () => {
+  const result = decide([])
+  assert.equal(result.status, 'NO_PLAN')
+  assert.deepEqual(result.available, [])
+  assert.throws(() => decide([], 4), /不能领取/)
+  assert.throws(() => decide(issues().slice(0, 30)), /缺少/)
 })
